@@ -8,7 +8,7 @@ ConfigDialog::ConfigDialog(const ServerConfig &cfg, QWidget *parent)
     : QDialog(parent), m_cfg(cfg)
 {
     setWindowTitle(tr("服务器配置"));
-    setMinimumWidth(360);
+    setMinimumWidth(380);
 
     auto *form = new QFormLayout;
     m_host = new QLineEdit(m_cfg.host, this);
@@ -20,9 +20,8 @@ ConfigDialog::ConfigDialog(const ServerConfig &cfg, QWidget *parent)
     m_httpsPort->setValue(m_cfg.httpsPort);
     m_httpsPort->setSpecialValueText(tr("不启用"));
     m_sources = new QLineEdit(m_cfg.sources, this);
-    m_sources->setToolTip(tr("空格分隔，如: netease kuwo migu"));
-    m_follow = new QCheckBox(tr("按音源顺序匹配"), this);
-    m_follow->setChecked(m_cfg.followSourceOrder);
+    m_sources->setPlaceholderText(tr("留空 = 上游默认 (kugou bodian migu ytdlp)"));
+    m_sources->setToolTip(tr("空格分隔，可选: qq kugou kuwo bodian migu joox youtube youtubedl ytdlp bilibili bilivideo pyncmd"));
     m_strict = new QCheckBox(tr("严格模式"), this);
     m_strict->setChecked(m_cfg.strict);
 
@@ -30,7 +29,6 @@ ConfigDialog::ConfigDialog(const ServerConfig &cfg, QWidget *parent)
     form->addRow(tr("HTTP 端口"), m_port);
     form->addRow(tr("HTTPS 端口"), m_httpsPort);
     form->addRow(tr("音源"), m_sources);
-    form->addRow(m_follow);
     form->addRow(m_strict);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -50,7 +48,6 @@ void ConfigDialog::apply()
     m_cfg.port = quint16(m_port->value());
     m_cfg.httpsPort = quint16(m_httpsPort->value());
     m_cfg.sources = m_sources->text().trimmed();
-    m_cfg.followSourceOrder = m_follow->isChecked();
     m_cfg.strict = m_strict->isChecked();
     accept();
 }

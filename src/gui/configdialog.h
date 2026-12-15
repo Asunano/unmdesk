@@ -23,6 +23,5 @@ private:
     QSpinBox *m_port;
     QSpinBox *m_httpsPort;
     QLineEdit *m_sources;
-    QCheckBox *m_follow;
     QCheckBox *m_strict;
 };

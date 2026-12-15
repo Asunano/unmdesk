@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 打包 Linux tar.gz：主程序 + Qt 依赖(linuxdeployqt 可选) + server bundle
-# 用法: scripts/package-linux.sh <版本号> [server版本，默认 v0.29.0]
+# 用法: scripts/package-linux.sh <版本号> [server版本，默认 v0.30.0]
 set -euo pipefail
 VER="${1:?usage: package-linux.sh <version> [server-version]}"
-SRV="${2:-v0.29.0}"
+SRV="${2:-v0.30.0}"
 
 rm -rf dist && mkdir -p dist
 cp build/UNMDesk dist/

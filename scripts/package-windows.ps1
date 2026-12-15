@@ -1,7 +1,7 @@
-param([string]$Version, [string]$ServerVersion = "v0.29.0")
+param([string]$Version, [string]$ServerVersion = "v0.30.0")
 
 $ErrorActionPreference = "Stop"
-if (-not $Version) { throw "usage: package-windows.ps1 -Version 0.1.0 [-ServerVersion v0.29.0]" }
+if (-not $Version) { throw "usage: package-windows.ps1 -Version 0.1.0 [-ServerVersion v0.30.0]" }
 
 $dist = "dist"
 if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
