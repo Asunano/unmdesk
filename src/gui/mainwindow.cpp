@@ -443,7 +443,7 @@ void MainWindow::onInstallCert(bool checked)
             }
             m_certPoll->start();
         } else {
-            onLog(tr("未找到 ca.crt（HTTPS 端口已配置但未生成）：检查 %1 端口是否被占用导致 server 退出").arg(m_cfg.httpsPort));
+            onLog(tr("未找到 ca.crt：证书文件需与程序同目录（完整安装包自带）。请解压完整包，或从上游仓库获取 ca.crt 放到程序目录"));
             m_cert->setChecked(false);
         }
         return;

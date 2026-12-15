@@ -9,6 +9,7 @@ rm -rf dist && mkdir -p dist
 cp build/UNMDesk dist/
 cp README.md dist/
 curl -sL "https://github.com/UnblockNeteaseMusic/server/releases/download/${SRV}/unblockneteasemusic-linux-x64" -o dist/unblockneteasemusic
+curl -sL "https://raw.githubusercontent.com/UnblockNeteaseMusic/server/${SRV}/ca.crt" -o dist/ca.crt
 chmod +x dist/unblockneteasemusic dist/UNMDesk
 
 tar czf "unmdesk-${VER}-linux-x64.tar.gz" -C dist .
