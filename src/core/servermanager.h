@@ -17,8 +17,9 @@ public:
 
     void setConfig(const ServerConfig &cfg);
     bool start();        // false = 找不到 server 程序
+    void restart();      // 停止 + 立即按新配置拉起
     void stop();
-    bool running() const;
+    bool running() const { return m_proc != nullptr; }
     QString programDescription() const { return m_desc; }
 
 signals:

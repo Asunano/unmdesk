@@ -89,6 +89,10 @@ bool ServerManager::start()
         onFinished(code, st);
     });
 
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError e) {
+        emit log(QStringLiteral("进程错误(%1): %2").arg(int(e)).arg(proc->errorString()));
+    });
+
     m_proc = proc;
     QElapsedTimer t;
     t.start();
@@ -97,6 +101,13 @@ bool ServerManager::start()
     emit stateChanged(true);
     emit log(QStringLiteral("server 启动: %1 %2").arg(m_program, (m_args + m_cfg.toArgs()).join(QLatin1Char(' '))));
     return true;
+}
+
+void ServerManager::restart()
+{
+    stop();
+    m_failCount = 0;
+    start();
 }
 
 void ServerManager::stop()

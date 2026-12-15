@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            name: linux-x64
+            pkg: scripts/package-linux.sh
+          - os: windows-2022
+            name: win-x64
+            pkg: ''
+    runs-on: ${{ matrix.os }}
+    name: Build (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.4.*'
+          cache: true
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/package-windows.ps1 -Version ${{ github.ref_name }} -ServerVersion v0.29.0
+
+      - name: Package (linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y unzip
+          scripts/package-linux.sh ${{ github.ref_name }} v0.29.0
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unmdesk-${{ matrix.name }}
+          path: |
+            unmdesk-*.zip
+            unmdesk-*.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: assets
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: assets/*
+          generate_release_notes: true

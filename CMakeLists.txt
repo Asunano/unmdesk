@@ -11,6 +11,8 @@ find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
 add_executable(UNMDesk WIN32
     src/main.cpp
     src/core/servermanager.cpp
+    src/gui/configdialog.cpp
+    src/gui/mainwindow.cpp
 )
 
 target_link_libraries(UNMDesk PRIVATE Qt6::Widgets)
