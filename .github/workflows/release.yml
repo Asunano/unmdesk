@@ -37,7 +37,9 @@ jobs:
       - name: Package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: scripts/package-windows.ps1 -Version ${{ github.ref_name }} -ServerVersion v0.29.0
+        run: |
+          scripts/package-windows.ps1 -Version ${{ github.ref_name }} -ServerVersion v0.29.0
+          scripts/package-windows.ps1 -Version ${{ github.ref_name }} -UiOnly
 
       - name: Package (linux)
         if: runner.os == 'Linux'

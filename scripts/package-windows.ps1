@@ -1,7 +1,10 @@
-param([string]$Version, [string]$ServerVersion = "v0.29.0")
+param(
+    [Parameter(Mandatory=$true)][string]$Version,
+    [string]$ServerVersion = "v0.29.0",
+    [switch]$UiOnly
+)
 
 $ErrorActionPreference = "Stop"
-if (-not $Version) { throw "usage: package-windows.ps1 -Version 0.1.0 [-ServerVersion v0.29.0]" }
 
 $dist = "dist"
 if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
@@ -11,13 +14,13 @@ New-Item -ItemType Directory -Path $dist | Out-Null
 Copy-Item build/Release/UNMDesk.exe $dist/
 windeployqt --no-translations --no-system-d3d-compiler --no-opengl-sw $dist/UNMDesk.exe
 
-# 2) UnblockNeteaseMusic server（上游预编译 bundle，免 Node）
-Invoke-WebRequest "https://github.com/UnblockNeteaseMusic/server/releases/download/$ServerVersion/unblockneteasemusic-win-x64.exe" -OutFile "$dist/unblockneteasemusic.exe"
+if (-not $UiOnly) {
+    # 2) UnblockNeteaseMusic server（上游预编译 bundle，免 Node）
+    Invoke-WebRequest "https://github.com/UnblockNeteaseMusic/server/releases/download/$ServerVersion/unblockneteasemusic-win-x64.exe" -OutFile "$dist/unblockneteasemusic.exe"
+    Copy-Item README.md $dist/
+}
 
-# 3) 说明文档
-Copy-Item README.md $dist/
-
-$zip = "unmdesk-$Version-win-x64.zip"
+$zip = if ($UiOnly) { "unmdesk-ui-only-$Version-win-x64.zip" } else { "unmdesk-$Version-win-x64.zip" }
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path "$dist/*" -DestinationPath $zip
 Write-Host "打包完成: $zip"
