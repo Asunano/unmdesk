@@ -1,8 +1,5 @@
 #include <QApplication>
-#include <QSettings>
 
-#include "core/config.h"
-#include "core/servermanager.h"
 #include "gui/icons.h"
 #include "gui/mainwindow.h"
 #include "gui/theme.h"
@@ -14,7 +11,7 @@ int main(int argc, char *argv[])
     QApplication::setApplicationVersion(QStringLiteral(UNMDESK_VERSION));
     QApplication::setOrganizationName(QStringLiteral("Asunano"));
 
-    Theme::apply(app);
+    Theme::apply(app, Theme::isDark());
     app.setWindowIcon(Icons::appIcon());
 
     MainWindow win;

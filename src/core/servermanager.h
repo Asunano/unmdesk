@@ -20,6 +20,7 @@ public:
     void restart();      // 停止 + 立即按新配置拉起
     void stop();
     bool running() const { return m_proc != nullptr; }
+    qint64 startedAtSecs() const { return m_startedAt / 1000; }
     QString programDescription() const { return m_desc; }
 
 signals:
