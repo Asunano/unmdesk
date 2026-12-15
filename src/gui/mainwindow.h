@@ -34,6 +34,7 @@ private slots:
     void onSaveConfig();
     void onRestoreDefaults();
     void onInstallCert(bool checked);
+    void installCertNow(const QString &cert);
     void onToggleTheme();
 
 private:
@@ -69,5 +70,7 @@ private:
 
     QStackedWidget *m_stack = nullptr;
     QSystemTrayIcon *m_tray = nullptr;
+    QTimer *m_certPoll = nullptr;
+    int m_certTries = 0;
     bool m_quitting = false;
 };

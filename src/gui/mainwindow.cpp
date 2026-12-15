@@ -406,23 +406,61 @@ QString MainWindow::findCaCert() const
 
 void MainWindow::onInstallCert(bool checked)
 {
-    const QString cert = findCaCert();
-    if (cert.isEmpty()) {
-        onLog(tr("未找到 ca.crt（server 首次以 HTTPS 模式启动后生成）"));
-        m_cert->setChecked(false);
-        return;
-    }
     if (!checked) {
         onLog(tr("如需移除证书，请在系统信任库中手动删除 UnblockNeteaseMusic CA"));
         return;
     }
+
+    // ca.crt 由 server 在启用 HTTPS 后生成。未启用则自动开启 23333 并热重启，
+    // 轮询等待证书落盘后再继续提权安装（参考上游 discussion #426）。
+    const QString cert = findCaCert();
+    if (cert.isEmpty()) {
+        if (m_cfg.httpsPort == 0) {
+            m_cfg.httpsPort = 23333;
+            m_httpsPort->setValue(23333);
+            QSettings s;
+            m_cfg.save(&s);
+            m_mgr.setConfig(m_cfg);
+            m_mgr.restart();
+            onLog(tr("ca.crt 需 HTTPS 模式：已自动启用 HTTPS 端口 23333 并重启 server，等待证书生成…"));
+            m_certTries = 0;
+            if (!m_certPoll) {
+                m_certPoll = new QTimer(this);
+                m_certPoll->setInterval(2000);
+                connect(m_certPoll, &QTimer::timeout, this, [this]() {
+                    const QString c = findCaCert();
+                    if (!c.isEmpty()) {
+                        m_certPoll->stop();
+                        onLog(tr("ca.crt 已生成，开始安装"));
+                        m_cert->setChecked(true);
+                        onInstallCert(true);
+                    } else if (++m_certTries > 5) {
+                        m_certPoll->stop();
+                        m_cert->setChecked(false);
+                        onLog(tr("等待 ca.crt 超时（10s）：检查 23333 端口是否被占用，或 server 是否正常启动"));
+                    }
+                });
+            }
+            m_certPoll->start();
+        } else {
+            onLog(tr("未找到 ca.crt（HTTPS 端口已配置但未生成）：检查 %1 端口是否被占用导致 server 退出").arg(m_cfg.httpsPort));
+            m_cert->setChecked(false);
+        }
+        return;
+    }
+    installCertNow(cert);
+}
+
+void MainWindow::installCertNow(const QString &cert)
+{
 #ifdef Q_OS_WIN
     // certutil 需要管理员权限，通过 PowerShell 提权拉起；结果无法回收，写日志提示
     const QString cmd = QStringLiteral(
                             "Start-Process certutil -Verb RunAs -ArgumentList '-addstore','-f','root','%1'")
                             .arg(cert);
     const bool ok = QProcess::startDetached(QStringLiteral("powershell"), {QStringLiteral("-Command"), cmd});
-    onLog(ok ? tr("已请求管理员权限安装证书，请在弹出的 UAC 窗口中确认") : tr("无法启动提权安装程序"));
+    onLog(ok ? tr("已请求管理员权限安装证书，请在弹出的 UAC 窗口中确认")
+             : tr("无法启动提权安装程序"));
 #else
     const bool ok = QProcess::startDetached(QStringLiteral("pkexec"),
                                             {QStringLiteral("cp"), cert,
