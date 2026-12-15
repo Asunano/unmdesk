@@ -37,13 +37,13 @@ jobs:
       - name: Package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: scripts/package-windows.ps1 -Version ${{ github.ref_name }} -ServerVersion v0.30.0
+        run: scripts/package-windows.ps1 -Version ${{ github.ref_name }} -ServerVersion v0.29.0
 
       - name: Package (linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update && sudo apt-get install -y unzip
-          scripts/package-linux.sh ${{ github.ref_name }} v0.30.0
+          scripts/package-linux.sh ${{ github.ref_name }} v0.29.0
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
