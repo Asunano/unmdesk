@@ -39,4 +39,5 @@ private:
     QTimer m_restartTimer;
     int m_failCount = 0;
     qint64 m_startedAt = 0;
+    bool m_userStop = false; // 用户主动停止时，禁用崩溃退避重启
 };

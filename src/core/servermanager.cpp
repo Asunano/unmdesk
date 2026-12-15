@@ -113,6 +113,7 @@ void ServerManager::restart()
 void ServerManager::stop()
 {
     m_restartTimer.stop(); // 主动停止不触发退避重启
+    m_userStop = true;
     if (!m_proc)
         return;
     auto *proc = m_proc;
@@ -124,8 +125,16 @@ void ServerManager::stop()
 
 void ServerManager::onFinished(int, QProcess::ExitStatus status)
 {
+    // Windows 上 server 是无窗口控制台程序，terminate()（投递 WM_CLOSE）无效，
+    // 最终靠 kill()（TerminateProcess）结束 → 表现为 CrashExit。
+    // 因此不能用 status 区分用户停止和真崩溃，必须用 m_userStop 标志。
+    if (m_userStop) {
+        m_userStop = false;
+        m_failCount = 0;
+        return;
+    }
     if (status != QProcess::CrashExit)
-        return; // 正常退出（用户 stop 或 server 主动退出）不重启
+        return; // server 主动正常退出不重启
     const qint64 uptime = QDateTime::currentMSecsSinceEpoch() - m_startedAt;
     if (uptime > 60000)
         m_failCount = 0; // 存活超 1 分钟，重新计数
