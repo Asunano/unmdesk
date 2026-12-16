@@ -32,6 +32,9 @@ public:
 
     State state() const { return m_state; }
     bool running() const { return m_state == State::Starting || m_state == State::Running; }
+    bool readyConfirmed() const { return m_readyConfirmed; }
+    bool retryPending() const { return m_restartTimer.isActive(); }
+    QString lastError() const { return m_lastError; }
     qint64 startedAtSecs() const { return m_startedAt / 1000; }
     QString programDescription() const { return m_desc; }
 
@@ -50,6 +53,10 @@ private:
     void handleStartFailure(QProcess *proc);
     void handleCrash();
     void scheduleRestart();
+    void markReady(bool confirmed);
+    void handleReadyTimeout();
+    void handleOutputLine(const QString &line);
+    QString checkPortsAvailable() const;
     void drainOutput(QProcess *proc);
     void flushOutput();
 
@@ -61,7 +68,11 @@ private:
     QString m_desc;
     QByteArray m_logBuffer;
     QTimer m_restartTimer;
+    QTimer m_readyTimer;
     int m_failCount = 0;
     qint64 m_startedAt = 0;
     bool m_pendingStart = false; // 停止过程中收到的启动请求：旧进程结束后再拉起
+    bool m_readyConfirmed = false;
+    QString m_lastError;
+    QString m_runtimeErrorHint;
 };

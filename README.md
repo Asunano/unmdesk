@@ -8,13 +8,17 @@
 
 ## 功能
 
-- 自动探测并拉起 UnblockNeteaseMusic server：预编译可执行文件（免 Node）或 `app.js` 目录形态（需系统 `node`）
+- 自动探测并拉起 UnblockNeteaseMusic server：优先使用预编译可执行文件（免 Node），其次 `app.js` 目录形态（需系统 `node`）
 - 失败自动退避重启：首次 1s 起、倍增至 60s 封顶，连续 8 次失败后停止；存活超过 60s 清零计数；正常退出不重启
-- 配置项：监听地址 / HTTP / HTTPS 端口 / 音源优先级 / 严格模式。保存前校验端口冲突、非法音源、非法监听地址；仅在 server 运行中时自动重启，已停止时只保存不启动
+- 启动前端口预检与就绪确认：以 server 的 `Server running @` 日志确认监听成功；端口冲突、`EADDRINUSE` 等错误会给出中文原因，12s 未确认就绪会提示但仍保持可用
+- 状态页信息面板：HTTP 代理地址（可复制）+ HTTPS 拦截状态（端口 / CA 信任 / 有效期）+ 当前音源 / 严格模式 + 最近错误，异常状态高亮提示
+- 音源可视化选择：12 个音源复选框多选、拖动调整优先级、常用预设（上游默认 / 常用多源 / 单源），并提示未安装 `yt-dlp` / `youtube-dl` 的外部依赖；状态页“切换音源…”与托盘音源子菜单可一键切换（自动重启 server）
+- 配置项：监听地址 / HTTP / HTTPS 端口 / 音源优先级 / 严格模式。保存前校验端口冲突、非法音源、非法监听地址；未保存更改提示与离开确认、重启确认、页内结果反馈、恢复默认二次确认
 - 非回环监听地址保存前二次确认（server 无身份验证，绑定 `0.0.0.0` 会暴露给局域网）
-- 单实例运行；关窗最小化到托盘；实时日志窗（最近 2000 行，UTF-8，按行缓冲）
-- 开机自启（Windows HKCU Run / Linux XDG autostart）；深浅双主题
-- CA 证书信任管理：带风险确认的安装 / 移除（Windows 写入系统根证书库；Linux 写入系统 CA 目录并执行 `update-ca-certificates`）
+- 单实例运行；关窗最小化到托盘（首次关闭有托盘提示）；托盘菜单含状态、启停、复制代理地址、音源预设；开机自启带 `--minimized` 直接进托盘
+- 实时日志窗（最近 2000 行，UTF-8，按行缓冲）：自动滚动开关、复制全部、清空、打开日志目录；同时写入文件日志（2 MB 轮转）
+- 开机自启（Windows HKCU Run / Linux XDG autostart）；深浅双主题；侧栏“检查更新”跳转 Release 页
+- CA 证书信任管理：风险确认、安装 / 移除、清理旧同名 CA、有效期/临期/过期提示（Windows 写入系统根证书库；Linux 写入系统 CA 目录并执行 `update-ca-certificates`）
 
 ## 使用
 
@@ -25,6 +29,8 @@
 > 音源留空 = 使用上游默认（`kugou / bodian / migu / ytdlp`）。可选音源：`qq kugou kuwo bodian migu joox youtube youtubedl ytdlp bilibili bilivideo pyncmd`，不区分大小写。
 >
 > HTTP 代理无需安装证书。新版网易云客户端有更严格的 SSL 校验；如遇连接失败，可在“配置”页开启 HTTPS 端口并安装 UnblockNeteaseMusic 的 CA 证书。
+>
+> 首页显示的 `127.0.0.1:23332` 始终是填到网易云客户端里的 HTTP 代理入口；HTTPS 端口（如 `55223`）是上游内部用于拦截网易云 HTTPS 请求的监听端口，不需要填到客户端。首页的 HTTPS 状态行会显示它是否就绪以及 CA 是否已受信任。
 >
 > **CA 证书安全提示**：上游以固定 `ca.crt` 分发给所有用户，对应的私钥并非仅本机持有。把该 CA 装入系统根证书库，意味着持有该私钥的人可能对这台电脑上的任意 HTTPS 站点进行中间人解密。仅在了解并接受风险时安装；随时可在“配置”页取消勾选“信任 CA 证书”来移除。
 
@@ -39,14 +45,14 @@ cd build
 ctest -C Release --output-on-failure
 ```
 
-单元测试（`tests/`）覆盖参数拼装、配置校验与脏数据清洗、PowerShell 命令编码、Desktop Entry 转义，以及 ServerManager 的启停、重启排队、启动失败恢复、崩溃退避重启（崩溃信号用例在 Unix 上运行）。CI 配置为在 Ubuntu 22.04 与 Windows 2022 上构建并运行测试；Release 流水线在 Windows 上测试、打包并校验上游文件哈希。
+单元测试（`tests/`）覆盖参数拼装、配置校验与脏数据清洗、证书指纹/有效期解析、PowerShell 命令编码、Desktop Entry 转义，以及 ServerManager 的启停、重启排队、就绪确认、端口占用预检、启动失败恢复、崩溃退避重启（崩溃信号用例在 Unix 上运行）。CI 配置为在 Ubuntu 22.04 与 Windows 2022 上构建并运行测试；Release 流水线在 Windows 上测试、打包并校验上游文件哈希。
 
 ## server 部署形态（自动探测）
 
 核心层在程序目录下按序探测：
 
-1. `unblock*` / `server*` **目录**（含 `app.js`）→ 用系统 `node` 启动
-2. `unblock*` **可执行文件**（上游预编译 bundle）→ 直接启动
+1. `unblock*` **可执行文件**（上游预编译 bundle）→ 直接启动（优先）
+2. `unblock*` / `server*` **目录**（含 `app.js`）→ 用系统 `node` 启动
 
 ## server 版本与发布
 

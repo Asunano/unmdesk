@@ -16,8 +16,17 @@ private slots:
 void CertHelpersTest::knownCertificateFingerprint()
 {
     // 上游 v0.29.0 的 ca.crt：SHA-1 指纹应与 Windows 证书库 Thumbprint 完全一致
-    const QString fingerprint = CertHelpers::sha1Fingerprint(QString::fromUtf8(UNMDESK_TEST_CERT_FILE));
-    QCOMPARE(fingerprint, QStringLiteral("7D3EA9D87EA2F2600FCCE237AA8989B8805549DC"));
+    const QString path = QString::fromUtf8(UNMDESK_TEST_CERT_FILE);
+    QCOMPARE(CertHelpers::sha1Fingerprint(path),
+             QStringLiteral("7D3EA9D87EA2F2600FCCE237AA8989B8805549DC"));
+
+    const CertHelpers::CertificateInfo info = CertHelpers::readCertificate(path);
+    QVERIFY(info.ok);
+    QCOMPARE(info.fingerprint, QStringLiteral("7D3EA9D87EA2F2600FCCE237AA8989B8805549DC"));
+    QVERIFY(info.notBefore.isValid());
+    QVERIFY(info.notAfter.isValid());
+    QVERIFY(info.notBefore < info.notAfter);
+    QVERIFY(info.notAfter > QDateTime::currentDateTime());
 }
 
 void CertHelpersTest::invalidInputsReturnEmpty()

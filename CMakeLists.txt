@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(UNMDesk VERSION 0.1.9 LANGUAGES CXX DESCRIPTION "Cross-platform desktop client for UnblockNeteaseMusic")
+project(UNMDesk VERSION 0.2.0 LANGUAGES CXX DESCRIPTION "Cross-platform desktop client for UnblockNeteaseMusic")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,6 +23,7 @@ add_executable(UNMDesk WIN32
     src/main.cpp
     src/core/servermanager.cpp
     src/gui/mainwindow.cpp
+    src/gui/sourcedialog.cpp
 )
 
 target_link_libraries(UNMDesk PRIVATE Qt6::Widgets Qt6::Network)

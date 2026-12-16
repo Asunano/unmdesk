@@ -4,6 +4,7 @@
 #include <QLockFile>
 #include <QMessageBox>
 #include <QStandardPaths>
+#include <QSystemTrayIcon>
 
 #include "gui/icons.h"
 #include "gui/mainwindow.h"
@@ -37,6 +38,8 @@ int main(int argc, char *argv[])
     app.setWindowIcon(Icons::appIcon());
 
     MainWindow win;
-    win.show();
+    const bool startMinimized = app.arguments().contains(QStringLiteral("--minimized"));
+    if (!startMinimized || !QSystemTrayIcon::isSystemTrayAvailable())
+        win.show();
     return app.exec();
 }

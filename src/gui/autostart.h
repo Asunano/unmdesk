@@ -15,12 +15,12 @@ constexpr auto RUN_VALUE = "UNMDesk";
 
 inline QString exePath() { return QCoreApplication::applicationFilePath(); }
 
-// Windows Run 值：路径加双引号，兼容带空格的安装目录
+// Windows Run 值：路径加双引号，兼容带空格的安装目录；--minimized 让开机自启直接进托盘
 inline QString buildWindowsRunValue(const QString &path)
 {
     QString escaped = path;
     escaped.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-    return QStringLiteral("\"") + escaped + QStringLiteral("\"");
+    return QStringLiteral("\"") + escaped + QStringLiteral("\" --minimized");
 }
 
 // Desktop Entry 规范的 Exec 引号与转义（% 是字段码前缀，需要写成 %%）
@@ -47,7 +47,7 @@ inline QString buildDesktopEntry(const QString &path)
     return QStringLiteral("[Desktop Entry]\n"
                           "Type=Application\n"
                           "Name=UNMDesk\n"
-                          "Exec=%1\n"
+                          "Exec=%1 --minimized\n"
                           "Terminal=false\n"
                           "Hidden=false\n"
                           "X-GNOME-Autostart-enabled=true\n")
@@ -77,7 +77,7 @@ inline bool enabled()
     if (!f.open(QIODevice::ReadOnly))
         return false;
     const QString text = QString::fromUtf8(f.readAll());
-    return text.contains(QStringLiteral("Exec=%1\n").arg(desktopExecQuote(exePath())));
+    return text.contains(QStringLiteral("Exec=%1 --minimized\n").arg(desktopExecQuote(exePath())));
 #endif
 }
 

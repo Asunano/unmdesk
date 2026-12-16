@@ -3,6 +3,8 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QHostAddress>
+#include <QTcpServer>
 #include <QTemporaryDir>
 
 #include <memory>
@@ -123,6 +125,8 @@ private slots:
     void rapidStopStartQueuesSecondStart();
     void failedToStartRecoversAndBacksOff();
     void missingProgramReturnsFalse();
+    void portConflictIsReportedBeforeLaunch();
+    void staysStartingWithoutReadinessLog();
 #ifndef Q_OS_WIN
     void crashTriggersBackoffRestart();
 #endif
@@ -161,6 +165,7 @@ void ServerManagerTest::startsAndParsesBufferedUtf8Logs()
     mgr.setConfig(cfg);
     QVERIFY(mgr.start());
     QTRY_COMPARE_WITH_TIMEOUT(int(mgr.state()), int(ServerManager::State::Running), kWaitMs);
+    QVERIFY(mgr.readyConfirmed());
 
     QTRY_VERIFY_WITH_TIMEOUT(logs.contains(QStringLiteral("fake server started")), kWaitMs);
     QTRY_VERIFY_WITH_TIMEOUT(logs.contains(QStringLiteral("partial line")), kWaitMs);
@@ -300,6 +305,45 @@ void ServerManagerTest::missingProgramReturnsFalse()
     QVERIFY(!mgr.start());
     QCOMPARE(int(mgr.state()), int(ServerManager::State::Stopped));
     QVERIFY(logs.contains(QStringLiteral("未找到 UnblockNeteaseMusic server")));
+}
+
+void ServerManagerTest::portConflictIsReportedBeforeLaunch()
+{
+    QTcpServer blocker;
+    QVERIFY(blocker.listen(QHostAddress::LocalHost, 0));
+    const quint16 busyPort = blocker.serverPort();
+    QVERIFY(busyPort > 0);
+
+    LogCollector logs;
+    ServerManager mgr;
+    connect(&mgr, &ServerManager::log, &mgr, [&logs](const QString &line) { logs.lines << line; });
+
+    ServerConfig cfg;
+    cfg.port = busyPort;
+    mgr.setConfig(cfg);
+    QVERIFY(!mgr.start());
+    QCOMPARE(int(mgr.state()), int(ServerManager::State::Stopped));
+    QVERIFY(mgr.lastError().contains(QString::number(busyPort)));
+    QVERIFY(mgr.lastError().contains(QStringLiteral("HTTP")));
+    QVERIFY(logs.contains(QStringLiteral("端口 %1").arg(busyPort)));
+    blocker.close();
+}
+
+void ServerManagerTest::staysStartingWithoutReadinessLog()
+{
+    qputenv("UNMDESK_FAKE_MODE", "noready");
+    LogCollector logs;
+    ServerManager mgr;
+    connect(&mgr, &ServerManager::log, &mgr, [&logs](const QString &line) { logs.lines << line; });
+
+    mgr.setConfig(ServerConfig{});
+    QVERIFY(mgr.start());
+    QTRY_VERIFY_WITH_TIMEOUT(logs.contains(QStringLiteral("fake server started")), 5000);
+    QTest::qWait(500);
+    QCOMPARE(int(mgr.state()), int(ServerManager::State::Starting));
+    QVERIFY(!mgr.readyConfirmed());
+    mgr.stop();
+    QTRY_COMPARE_WITH_TIMEOUT(int(mgr.state()), int(ServerManager::State::Stopped), kWaitMs);
 }
 
 #ifndef Q_OS_WIN

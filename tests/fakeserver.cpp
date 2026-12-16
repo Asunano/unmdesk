@@ -38,7 +38,7 @@ void recordArgs(int argc, char **argv)
 }
 } // namespace
 
-// 测试替身：通过 UNMDESK_FAKE_MODE 控制行为（stay / exit0 / exit3 / crash）。
+// 测试替身：通过 UNMDESK_FAKE_MODE 控制行为（stay / noready / exit0 / exit3 / crash）。
 int main(int argc, char **argv)
 {
     const std::string mode = envOr("UNMDESK_FAKE_MODE", "stay");
@@ -72,6 +72,11 @@ int main(int argc, char **argv)
     std::fputs("line\n", stderr);
     std::fputs("\xE4\xB8\xAD\xE6\x96\x87\xE6\x97\xA5\xE5\xBF\x97\n", stderr); // “中文日志” UTF-8
     std::fflush(stderr);
+    if (mode != "noready") {
+        // 与上游 logger 的就绪日志一致，ServerManager 以此确认已开始监听
+        std::fputs("INFO: (app) HTTP Server running @ http://127.0.0.1:23332\n", stderr);
+        std::fflush(stderr);
+    }
     for (;;)
         sleepMs(50);
 }

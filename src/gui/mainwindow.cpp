@@ -1,10 +1,12 @@
 #include "gui/mainwindow.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QClipboard>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -14,15 +16,19 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QScrollBar>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStandardPaths>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include "core/certhelpers.h"
 #include "core/powershell.h"
 #include "gui/autostart.h"
 #include "gui/icons.h"
+#include "gui/sourcedialog.h"
 #include "gui/theme.h"
 #include "gui/toggleswitch.h"
 
@@ -81,34 +87,77 @@ MainWindow::MainWindow(QWidget *parent)
     setCentralWidget(root);
     resize(860, 600);
 
+    initLogFile();
     connect(&m_mgr, &ServerManager::log, this, &MainWindow::onLog);
     connect(&m_mgr, &ServerManager::stateChanged, this, &MainWindow::onStateChanged);
     m_tick.setInterval(1000);
     connect(&m_tick, &QTimer::timeout, this, &MainWindow::onTick);
 
+    refreshCertificateState();
     updateStatusUI(ServerManager::State::Stopped);
     updateSubText(ServerManager::State::Stopped);
     buildTray();
+    updateStatusDetails();
+    updateTrayMenu();
     m_mgr.start(); // 启动即自动拉起 server
+    updateStatusUI(m_mgr.state());
+    updateSubText(m_mgr.state());
+    updateStatusDetails();
     m_tick.start();
 }
 
 void MainWindow::buildTray()
 {
-    auto *menu = new QMenu(this);
-    menu->addAction(tr("打开主界面"), this, &QWidget::showNormal);
-    menu->addAction(tr("退出"), qApp, [this]() {
+    m_trayMenu = new QMenu(this);
+    m_trayStatus = m_trayMenu->addAction(QString());
+    m_trayStatus->setEnabled(false);
+    m_trayPower = m_trayMenu->addAction(tr("停止 server"), this, &MainWindow::onPower);
+    m_trayCopy = m_trayMenu->addAction(tr("复制代理地址"), this, [this]() {
+        QGuiApplication::clipboard()->setText(proxyAddress());
+    });
+    m_trayMenu->addSeparator();
+
+    m_traySourceMenu = m_trayMenu->addMenu(tr("切换音源"));
+    const QList<SourcePreset> presets = SourcePresets::all();
+    for (const SourcePreset &preset : presets) {
+        QAction *action = m_traySourceMenu->addAction(preset.label);
+        action->setCheckable(true);
+        action->setData(preset.sources);
+        const QString sources = preset.sources;
+        connect(action, &QAction::triggered, this, [this, sources]() { applySourcesNow(sources); });
+    }
+    m_traySourceMenu->addSeparator();
+    m_traySourceMenu->addAction(tr("更多音源设置…"), this, [this]() {
+        showNormal();
+        raise();
+        activateWindow();
+        openSourceDialog();
+    });
+
+    m_trayMenu->addSeparator();
+    m_trayMenu->addAction(tr("打开主界面"), this, [this]() {
+        showNormal();
+        raise();
+        activateWindow();
+    });
+    m_trayMenu->addAction(tr("退出"), qApp, [this]() {
         m_quitting = true;
-        close();
-        qApp->quit();
+        if (close())
+            qApp->quit();
+        else
+            m_quitting = false;
     });
     m_tray = new QSystemTrayIcon(Icons::appIcon(), this);
-    m_tray->setContextMenu(menu);
+    m_tray->setContextMenu(m_trayMenu);
     m_tray->setToolTip(QStringLiteral("UNMDesk"));
     connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason r) {
-        if (r == QSystemTrayIcon::Trigger || r == QSystemTrayIcon::DoubleClick)
+        if (r == QSystemTrayIcon::Trigger || r == QSystemTrayIcon::DoubleClick) {
             showNormal();
+            raise();
+            activateWindow();
+        }
     });
+    connect(m_trayMenu, &QMenu::aboutToShow, this, &MainWindow::updateTrayMenu);
     m_tray->show();
 }
 
@@ -160,9 +209,19 @@ QWidget *MainWindow::buildSide()
     lay->addWidget(m_themeBtn);
     refreshTheme();
 
+    m_updateBtn = new QPushButton(tr("检查更新 ↗"), this);
+    m_updateBtn->setObjectName(QStringLiteral("sideLink"));
+    m_updateBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_updateBtn, &QPushButton::clicked, this, []() {
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/Asunano/unmdesk/releases/latest")));
+    });
+    lay->addWidget(m_updateBtn);
+
     // 版本号统一来源：CMake 从 SERVER_VERSION 注入 UNMDESK_SERVER_VERSION
     auto *foot = new QLabel(QStringLiteral("v" UNMDESK_VERSION " · server " UNMDESK_SERVER_VERSION), this);
     foot->setObjectName(QStringLiteral("foot"));
+    foot->setToolTip(tr("当前使用的 server 程序：%1")
+                         .arg(m_mgr.programDescription().isEmpty() ? tr("未找到") : m_mgr.programDescription()));
     lay->addWidget(foot);
     return side;
 }
@@ -178,10 +237,25 @@ void MainWindow::onToggleTheme()
     Theme::apply(*qApp, Theme::isDark());
     refreshTheme();
     updateStatusUI(m_mgr.state()); // 状态徽章/电源键颜色随主题刷新
+    updateStatusDetails();
 }
 
 void MainWindow::switchPage(int idx)
 {
+    if (m_stack && m_stack->currentIndex() == 2 && idx != 2 && m_dirty) {
+        const auto answer = QMessageBox::question(
+            this, tr("未保存的更改"),
+            tr("配置页有未保存的更改，离开将丢弃这些修改。\n\n确定要离开吗？"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            m_navState->setChecked(m_stack->currentIndex() == 0);
+            m_navLog->setChecked(m_stack->currentIndex() == 1);
+            m_navCfg->setChecked(m_stack->currentIndex() == 2);
+            return;
+        }
+        loadFieldsFromConfig();
+        setDirty(false);
+    }
     m_stack->setCurrentIndex(idx);
     m_navState->setChecked(idx == 0);
     m_navLog->setChecked(idx == 1);
@@ -200,7 +274,7 @@ QWidget *MainWindow::buildStatusPage()
     m_badge->setObjectName(QStringLiteral("badge"));
     m_badge->setAlignment(Qt::AlignCenter);
 
-    auto *title = new QLabel(tr("在网易云客户端中设置代理为"), this);
+    auto *title = new QLabel(tr("在网易云客户端中设置 HTTP 代理为"), this);
     title->setObjectName(QStringLiteral("heroTitle"));
     title->setAlignment(Qt::AlignCenter);
 
@@ -215,6 +289,56 @@ QWidget *MainWindow::buildStatusPage()
     m_sub->setObjectName(QStringLiteral("sub"));
     m_sub->setAlignment(Qt::AlignCenter);
 
+    auto *details = new QWidget(this);
+    details->setObjectName(QStringLiteral("statusCard"));
+    details->setMaximumWidth(560);
+    auto *dl = new QVBoxLayout(details);
+    dl->setContentsMargins(16, 12, 16, 12);
+    dl->setSpacing(8);
+
+    m_httpsSummary = new QLabel(details);
+    m_httpsSummary->setObjectName(QStringLiteral("statusRow"));
+    m_httpsSummary->setWordWrap(true);
+    m_sourceSummary = new QLabel(details);
+    m_sourceSummary->setObjectName(QStringLiteral("statusRow"));
+    m_sourceSummary->setWordWrap(true);
+    m_modeSummary = new QLabel(details);
+    m_modeSummary->setObjectName(QStringLiteral("statusRow"));
+    dl->addWidget(m_httpsSummary);
+    dl->addWidget(m_sourceSummary);
+    dl->addWidget(m_modeSummary);
+
+    auto *actions = new QHBoxLayout;
+    actions->setSpacing(8);
+    m_sourceSwitchBtn = new QPushButton(tr("切换音源…"), details);
+    m_sourceSwitchBtn->setObjectName(QStringLiteral("miniBtn"));
+    m_sourceSwitchBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_sourceSwitchBtn, &QPushButton::clicked, this, &MainWindow::openSourceDialog);
+    m_httpsManageBtn = new QPushButton(tr("管理 HTTPS / 证书"), details);
+    m_httpsManageBtn->setObjectName(QStringLiteral("miniBtn"));
+    m_httpsManageBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_httpsManageBtn, &QPushButton::clicked, this, [this]() { switchPage(2); });
+    m_pacBtn = new QPushButton(tr("复制 PAC 地址"), details);
+    m_pacBtn->setObjectName(QStringLiteral("miniBtn"));
+    m_pacBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_pacBtn, &QPushButton::clicked, this, [this]() {
+        const QString pac = QStringLiteral("http://%1/proxy.pac").arg(proxyAddress());
+        QGuiApplication::clipboard()->setText(pac);
+        onLog(tr("已复制 PAC 地址：%1").arg(pac));
+    });
+    actions->addWidget(m_sourceSwitchBtn);
+    actions->addWidget(m_httpsManageBtn);
+    actions->addWidget(m_pacBtn);
+    actions->addStretch(1);
+    dl->addLayout(actions);
+
+    m_errorLabel = new QLabel(this);
+    m_errorLabel->setObjectName(QStringLiteral("statusError"));
+    m_errorLabel->setAlignment(Qt::AlignCenter);
+    m_errorLabel->setWordWrap(true);
+    m_errorLabel->setMaximumWidth(580);
+    m_errorLabel->hide();
+
     m_power = new QPushButton(QStringLiteral("▶"), this);
     m_power->setObjectName(QStringLiteral("power"));
     m_power->setFixedSize(88, 88);
@@ -227,7 +351,10 @@ QWidget *MainWindow::buildStatusPage()
     lay->addWidget(title, 0, Qt::AlignCenter);
     lay->addWidget(m_addr, 0, Qt::AlignCenter);
     lay->addWidget(m_sub, 0, Qt::AlignCenter);
-    lay->addSpacing(20);
+    lay->addWidget(m_errorLabel, 0, Qt::AlignCenter);
+    lay->addSpacing(10);
+    lay->addWidget(details, 0, Qt::AlignHCenter);
+    lay->addSpacing(12);
     lay->addWidget(m_power, 0, Qt::AlignCenter);
     lay->addStretch(1);
     return page;
@@ -246,7 +373,8 @@ QString MainWindow::proxyAddress() const
 QString MainWindow::sourcesLabel() const
 {
     const QStringList src = m_cfg.parsedSources();
-    return src.isEmpty() ? tr("上游默认") : src.join(QLatin1Char(' '));
+    return src.isEmpty() ? tr("上游默认（kugou · bodian · migu · ytdlp）")
+                         : src.join(QStringLiteral(" → "));
 }
 
 void MainWindow::updateAddressDisplay()
@@ -262,8 +390,6 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev)
         const auto *me = static_cast<QMouseEvent *>(ev);
         if (me->button() != Qt::LeftButton)
             return QMainWindow::eventFilter(obj, ev);
-        if (!m_mgr.running())
-            return true;
         QGuiApplication::clipboard()->setText(proxyAddress());
         m_addrCopied = true;
         const int seq = ++m_addrCopySeq;
@@ -292,11 +418,16 @@ void MainWindow::onPower()
     case ServerManager::State::Stopping:
         break; // 停止中按钮已禁用
     }
+    updateStatusUI(m_mgr.state());
+    updateSubText(m_mgr.state());
+    updateStatusDetails();
+    updateTrayMenu();
 }
 
 void MainWindow::onTick()
 {
     updateSubText(m_mgr.state());
+    updateTrayMenu();
 }
 
 void MainWindow::updateStatusUI(ServerManager::State state)
@@ -307,7 +438,6 @@ void MainWindow::updateStatusUI(ServerManager::State state)
     const QString err = QString::fromLatin1(c.err);
     const QString warn = QString::fromLatin1(c.warn);
 
-    const bool active = (state == State::Running || state == State::Starting);
     QString badgeText, color, badgeBg, badgeBorder, powerText, powerBg, powerHover;
     bool powerEnabled = true;
 
@@ -359,34 +489,152 @@ void MainWindow::updateStatusUI(ServerManager::State state)
     }
     m_power->setStyleSheet(ps);
 
-    m_addr->setEnabled(active);
+    m_addr->setEnabled(true);
     updateAddressDisplay();
 }
 
 void MainWindow::updateSubText(ServerManager::State state)
 {
     using State = ServerManager::State;
-    const QString src = sourcesLabel();
     switch (state) {
     case State::Running: {
         const qint64 secs = qMax<qint64>(0, QDateTime::currentSecsSinceEpoch() - m_mgr.startedAtSecs());
         const qint64 h = secs / 3600, m = (secs % 3600) / 60;
-        m_sub->setText(tr("运行 %1 时 %2 分 · 音源 %3")
-                           .arg(h)
-                           .arg(m, 2, 10, QLatin1Char('0'))
-                           .arg(src));
+        const QString uptime = tr("运行 %1 时 %2 分")
+                                   .arg(h)
+                                   .arg(m, 2, 10, QLatin1Char('0'));
+        m_sub->setText(m_mgr.readyConfirmed() ? uptime : tr("已启动（未确认端口监听）· %1").arg(uptime));
         break;
     }
     case State::Starting:
-        m_sub->setText(tr("正在启动 server… · 音源 %1").arg(src));
+        m_sub->setText(tr("正在启动 server，等待就绪…"));
         break;
     case State::Stopping:
         m_sub->setText(tr("正在停止 server…"));
         break;
     case State::Stopped:
-        m_sub->setText(tr("server 未运行 · 音源 %1").arg(src));
+        m_sub->setText(tr("server 未运行"));
         break;
     }
+
+    if (state == State::Stopped && !m_mgr.lastError().isEmpty()) {
+        const Theme::C c = Theme::isDark() ? Theme::dark() : Theme::light();
+        m_errorLabel->setText(tr("最近错误：%1").arg(m_mgr.lastError()));
+        m_errorLabel->setStyleSheet(QStringLiteral("color: %1;").arg(QString::fromLatin1(c.err)));
+        m_errorLabel->show();
+    } else {
+        m_errorLabel->hide();
+    }
+}
+
+void MainWindow::updateStatusDetails()
+{
+    if (!m_httpsSummary || !m_sourceSummary || !m_modeSummary)
+        return;
+    const Theme::C c = Theme::isDark() ? Theme::dark() : Theme::light();
+    const QString ok = QString::fromLatin1(c.ok);
+    const QString warn = QString::fromLatin1(c.warn);
+    const QString err = QString::fromLatin1(c.err);
+    const QString dim = QString::fromLatin1(c.dim);
+    const QString text = QString::fromLatin1(c.text);
+    const auto applyColor = [](QLabel *label, const QString &color) {
+        label->setStyleSheet(QStringLiteral("color: %1;").arg(color));
+    };
+
+    const QDateTime now = QDateTime::currentDateTime();
+    const bool hasCertInfo = m_certInfo.ok;
+    const bool certExpired = hasCertInfo && m_certInfo.notAfter.isValid() && m_certInfo.notAfter <= now;
+    const bool certExpiring = hasCertInfo && !certExpired && m_certInfo.notAfter.isValid()
+                              && now.daysTo(m_certInfo.notAfter) < 30;
+    const QString dateText = (hasCertInfo && m_certInfo.notAfter.isValid())
+                                 ? m_certInfo.notAfter.toString(QStringLiteral("yyyy-MM-dd"))
+                                 : QString();
+
+    QString httpsText, httpsColor;
+    if (m_cfg.httpsPort == 0) {
+        httpsText = m_certInstalled
+                        ? tr("HTTPS 拦截：未启用（HTTPS 端口为 0；CA 证书已信任）")
+                        : tr("HTTPS 拦截：未启用（新版网易云客户端可能需要 HTTPS）");
+        httpsColor = dim;
+    } else if (!m_certInstalled) {
+        httpsText = tr("HTTPS 拦截：已启用（内部端口 %1），但 CA 未受信任 —— 新版客户端可能无法播放")
+                        .arg(m_cfg.httpsPort);
+        httpsColor = warn;
+    } else if (!hasCertInfo) {
+        httpsText = tr("HTTPS 拦截：已启用（内部端口 %1），CA 已信任，但未找到 ca.crt，无法核验有效期")
+                        .arg(m_cfg.httpsPort);
+        httpsColor = warn;
+    } else if (certExpired) {
+        httpsText = tr("HTTPS 拦截：CA 证书已过期（%1），请更新 ca.crt 后重新安装").arg(dateText);
+        httpsColor = err;
+    } else if (certExpiring) {
+        httpsText = tr("HTTPS 拦截：已启用（内部端口 %1）· CA 已信任，但证书即将过期（%2）")
+                        .arg(m_cfg.httpsPort)
+                        .arg(dateText);
+        httpsColor = warn;
+    } else {
+        httpsText = tr("HTTPS 拦截：已启用（内部端口 %1）· CA 已信任（有效期至 %2）")
+                        .arg(m_cfg.httpsPort)
+                        .arg(dateText);
+        httpsColor = ok;
+    }
+    m_httpsSummary->setText(httpsText);
+    applyColor(m_httpsSummary, httpsColor);
+
+    const QStringList src = m_cfg.parsedSources();
+    QString srcText;
+    QString srcColor = text;
+    if (src.isEmpty()) {
+        srcText = tr("音源：上游默认（kugou · bodian · migu · ytdlp）");
+    } else if (src.size() == 1) {
+        srcText = tr("音源：%1（仅单源，部分歌曲可能无可用音源）").arg(src.first());
+        srcColor = warn;
+    } else {
+        srcText = tr("音源：%1（按顺序优先）").arg(src.join(QStringLiteral(" → ")));
+    }
+    m_sourceSummary->setText(srcText);
+    applyColor(m_sourceSummary, srcColor);
+
+    m_modeSummary->setText(m_cfg.strict ? tr("严格模式：已开启（仅处理网易云域名）") : tr("严格模式：已关闭"));
+    applyColor(m_modeSummary, dim);
+    updateTrayMenu();
+}
+
+void MainWindow::updateTrayMenu()
+{
+    if (!m_tray || !m_trayMenu || !m_trayStatus || !m_trayPower)
+        return;
+    using State = ServerManager::State;
+    QString stateText;
+    switch (m_mgr.state()) {
+    case State::Starting:
+        stateText = tr("启动中…");
+        break;
+    case State::Running:
+        stateText = m_mgr.readyConfirmed() ? tr("运行中（已就绪）") : tr("运行中（未确认端口监听）");
+        break;
+    case State::Stopping:
+        stateText = tr("正在停止…");
+        break;
+    case State::Stopped:
+        stateText = m_mgr.retryPending() ? tr("等待自动重试") : tr("已停止");
+        break;
+    }
+    if (m_mgr.state() == State::Running || m_mgr.state() == State::Starting)
+        stateText += QStringLiteral(" · ") + proxyAddress();
+    m_trayStatus->setText(tr("状态：%1").arg(stateText));
+    m_trayPower->setText(m_mgr.state() == State::Stopped ? tr("启动 server") : tr("停止 server"));
+    m_trayPower->setEnabled(m_mgr.state() != State::Stopping);
+
+    if (m_traySourceMenu) {
+        const QString current = m_cfg.normalizedSources();
+        const QList<QAction *> actions = m_traySourceMenu->actions();
+        for (QAction *action : actions) {
+            if (action->isCheckable())
+                action->setChecked(action->data().toString() == current);
+        }
+    }
+    m_tray->setToolTip(QStringLiteral("UNMDesk · %1").arg(stateText));
 }
 
 /* ---------- 日志页 ---------- */
@@ -397,9 +645,50 @@ QWidget *MainWindow::buildLogPage()
     lay->setContentsMargins(22, 22, 22, 22);
     lay->setSpacing(12);
 
-    auto *hd = new QLabel(tr("实时日志 · 最近 2000 行 · 自动滚动"), this);
+    auto *header = new QHBoxLayout;
+    header->setSpacing(8);
+    auto *hd = new QLabel(tr("实时日志 · 最近 2000 行"), this);
     hd->setObjectName(QStringLiteral("pageHd"));
-    lay->addWidget(hd);
+    header->addWidget(hd);
+    header->addStretch(1);
+
+    m_logAutoScrollBtn = new QPushButton(tr("自动滚动：开"), this);
+    m_logAutoScrollBtn->setObjectName(QStringLiteral("miniBtn"));
+    m_logAutoScrollBtn->setCheckable(true);
+    m_logAutoScrollBtn->setChecked(true);
+    m_logAutoScrollBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_logAutoScrollBtn, &QPushButton::toggled, this, [this](bool on) {
+        m_logAutoScroll = on;
+        m_logAutoScrollBtn->setText(on ? tr("自动滚动：开") : tr("自动滚动：关"));
+        if (on && m_log)
+            m_log->verticalScrollBar()->setValue(m_log->verticalScrollBar()->maximum());
+    });
+    m_logCopyBtn = new QPushButton(tr("复制全部"), this);
+    m_logCopyBtn->setObjectName(QStringLiteral("miniBtn"));
+    m_logCopyBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_logCopyBtn, &QPushButton::clicked, this, [this]() {
+        QGuiApplication::clipboard()->setText(m_log->toPlainText());
+        m_logCopyBtn->setText(tr("已复制 ✓"));
+        QTimer::singleShot(1500, this, [this]() {
+            if (m_logCopyBtn)
+                m_logCopyBtn->setText(tr("复制全部"));
+        });
+    });
+    m_logClearBtn = new QPushButton(tr("清空"), this);
+    m_logClearBtn->setObjectName(QStringLiteral("miniBtn"));
+    m_logClearBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_logClearBtn, &QPushButton::clicked, this, [this]() { m_log->clear(); });
+    m_logFolderBtn = new QPushButton(tr("打开日志目录"), this);
+    m_logFolderBtn->setObjectName(QStringLiteral("miniBtn"));
+    m_logFolderBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_logFolderBtn, &QPushButton::clicked, this, [this]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(m_logDir));
+    });
+    header->addWidget(m_logAutoScrollBtn);
+    header->addWidget(m_logCopyBtn);
+    header->addWidget(m_logClearBtn);
+    header->addWidget(m_logFolderBtn);
+    lay->addLayout(header);
 
     m_log = new QPlainTextEdit(this);
     m_log->setObjectName(QStringLiteral("logView"));
@@ -409,6 +698,40 @@ QWidget *MainWindow::buildLogPage()
     return page;
 }
 
+void MainWindow::initLogFile()
+{
+    const QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    m_logDir = QDir(base).filePath(QStringLiteral("logs"));
+    QDir().mkpath(m_logDir);
+    m_logFile.setFileName(QDir(m_logDir).filePath(QStringLiteral("unmdesk.log")));
+    m_logFile.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text);
+}
+
+void MainWindow::rotateLogFile()
+{
+    const QString path = m_logFile.fileName();
+    m_logFile.close();
+    const QString old = path + QStringLiteral(".old");
+    QFile::remove(old);
+    QFile::rename(path, old);
+    m_logFile.setFileName(path);
+    m_logFile.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text);
+}
+
+void MainWindow::appendLogFile(const QString &line)
+{
+    if (!m_logFile.isOpen())
+        return;
+    if (m_logFile.size() > 2 * 1024 * 1024)
+        rotateLogFile();
+    if (!m_logFile.isOpen())
+        return;
+    const QString stamped = QStringLiteral("[%1] %2\n")
+                                .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")), line);
+    m_logFile.write(stamped.toUtf8());
+    m_logFile.flush();
+}
+
 /* ---------- 配置页 ---------- */
 QWidget *MainWindow::buildConfigPage()
 {
@@ -416,9 +739,17 @@ QWidget *MainWindow::buildConfigPage()
     auto *outer = new QVBoxLayout(page);
     outer->setContentsMargins(22, 22, 22, 22);
     outer->setSpacing(12);
-    auto *hd = new QLabel(tr("配置 · 保存后自动重启运行中的 server"), this);
+
+    auto *header = new QHBoxLayout;
+    auto *hd = new QLabel(tr("配置 · 保存后自动重启运行中的 server（CA 证书开关立即生效）"), this);
     hd->setObjectName(QStringLiteral("pageHd"));
-    outer->addWidget(hd);
+    header->addWidget(hd);
+    header->addStretch(1);
+    m_dirtyLabel = new QLabel(tr("● 有未保存的更改"), this);
+    m_dirtyLabel->setObjectName(QStringLiteral("dirtyLabel"));
+    m_dirtyLabel->hide();
+    header->addWidget(m_dirtyLabel);
+    outer->addLayout(header);
 
     auto *card = new QWidget(this);
     card->setObjectName(QStringLiteral("formCard"));
@@ -454,10 +785,29 @@ QWidget *MainWindow::buildConfigPage()
     m_httpsPort->setValue(m_cfg.httpsPort);
     m_httpsPort->setSpecialValueText(tr("留空不启用"));
     addRow(tr("HTTPS 端口"), m_httpsPort);
-    m_sources = new QLineEdit(m_cfg.sources, this);
-    m_sources->setPlaceholderText(tr("留空 = 上游默认 (kugou bodian migu ytdlp)"));
-    m_sources->setToolTip(tr("空格分隔，可选: qq kugou kuwo bodian migu joox youtube youtubedl ytdlp bilibili bilivideo pyncmd"));
-    addRow(tr("音源"), m_sources);
+    m_httpsHint = new QLabel(this);
+    m_httpsHint->setObjectName(QStringLiteral("hintLabel"));
+    m_httpsHint->setWordWrap(true);
+    lay->addWidget(m_httpsHint);
+
+    m_sources = new QLineEdit(this);
+    m_sources->setReadOnly(true);
+    m_sources->setFocusPolicy(Qt::NoFocus);
+    m_sources->setText(m_cfg.normalizedSources());
+    m_sources->setPlaceholderText(tr("上游默认（kugou · bodian · migu · ytdlp）"));
+    m_sources->setToolTip(tr("点击右侧“选择音源…”按优先级勾选；全部不选 = 上游默认"));
+    m_editSourcesBtn = new QPushButton(tr("选择音源…"), this);
+    m_editSourcesBtn->setObjectName(QStringLiteral("miniBtn"));
+    m_editSourcesBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_editSourcesBtn, &QPushButton::clicked, this, &MainWindow::chooseSourcesForForm);
+    auto *sourceRow = new QWidget(this);
+    auto *sourceLay = new QHBoxLayout(sourceRow);
+    sourceLay->setContentsMargins(0, 0, 0, 0);
+    sourceLay->setSpacing(8);
+    sourceLay->addWidget(m_sources, 1);
+    sourceLay->addWidget(m_editSourcesBtn);
+    addRow(tr("音源（靠前优先）"), sourceRow);
+
     m_strict = new ToggleSwitch(tr("严格模式（仅拦截网易云域名）"), this);
     m_strict->setChecked(m_cfg.strict);
     lay->addWidget(m_strict);
@@ -469,23 +819,37 @@ QWidget *MainWindow::buildConfigPage()
     m_autostart->setChecked(AutoStart::enabled());
     lay->addWidget(m_autostart);
     m_cert = new ToggleSwitch(tr("信任 CA 证书（HTTPS 拦截需要，写入系统根证书库）"), this);
-    m_cert->setChecked(certificateInstalled());
     connect(m_cert, &QCheckBox::clicked, this, &MainWindow::onCertClicked);
     lay->addWidget(m_cert);
 
     lay->addStretch(1);
+    m_configFeedback = new QLabel(this);
+    m_configFeedback->setWordWrap(true);
+    m_configFeedback->hide();
+    lay->addWidget(m_configFeedback);
+
     auto *btns = new QHBoxLayout;
     btns->addStretch(1);
-    auto *restore = new QPushButton(tr("恢复服务器默认"), this);
-    restore->setObjectName(QStringLiteral("sbtn"));
-    restore->setToolTip(tr("仅重置监听地址/端口/音源/严格模式；不影响开机自启与 CA 证书"));
-    auto *save = new QPushButton(tr("保存并应用"), this);
-    save->setObjectName(QStringLiteral("saveBtn"));
-    connect(restore, &QPushButton::clicked, this, &MainWindow::onRestoreDefaults);
-    connect(save, &QPushButton::clicked, this, &MainWindow::onSaveConfig);
-    btns->addWidget(restore);
-    btns->addWidget(save);
+    m_restoreBtn = new QPushButton(tr("恢复服务器默认"), this);
+    m_restoreBtn->setObjectName(QStringLiteral("sbtn"));
+    m_restoreBtn->setToolTip(tr("仅重置监听地址/端口/音源/严格模式；不影响开机自启与 CA 证书（会先确认）"));
+    m_saveBtn = new QPushButton(tr("保存并应用"), this);
+    m_saveBtn->setObjectName(QStringLiteral("saveBtn"));
+    connect(m_restoreBtn, &QPushButton::clicked, this, &MainWindow::onRestoreDefaults);
+    connect(m_saveBtn, &QPushButton::clicked, this, &MainWindow::onSaveConfig);
+    btns->addWidget(m_restoreBtn);
+    btns->addWidget(m_saveBtn);
     lay->addLayout(btns);
+
+    connect(m_host, &QLineEdit::textChanged, this, [this](const QString &) { markDirty(); });
+    connect(m_port, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { markDirty(); });
+    connect(m_httpsPort, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) {
+        markDirty();
+        refreshHttpsHint();
+    });
+    connect(m_sources, &QLineEdit::textChanged, this, [this](const QString &) { markDirty(); });
+    connect(m_strict, &QCheckBox::toggled, this, [this](bool) { markDirty(); });
+    connect(m_autostart, &QCheckBox::toggled, this, [this](bool) { markDirty(); });
 
     outer->addWidget(card, 1);
     return page;
@@ -504,6 +868,7 @@ void MainWindow::onSaveConfig()
 
     const QString err = next.validate();
     if (!err.isEmpty()) {
+        showConfigFeedback(err, false);
         QMessageBox::warning(this, tr("配置无效"), err);
         return;
     }
@@ -522,39 +887,74 @@ void MainWindow::onSaveConfig()
             return;
     }
 
+    const bool runtimeChanged = next.host != m_cfg.host || next.port != m_cfg.port
+                                || next.httpsPort != m_cfg.httpsPort || next.sources != m_cfg.sources
+                                || next.strict != m_cfg.strict;
+    const bool wasActive = m_mgr.running();
+    if (wasActive && runtimeChanged) {
+        const auto answer = QMessageBox::question(
+            this, tr("重启 server"),
+            tr("保存后需要重启正在运行的 server，当前播放可能短暂中断。\n\n是否继续保存并重启？"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (answer != QMessageBox::Yes)
+            return;
+    }
+
     QSettings s;
     next.save(&s);
     s.sync();
     if (s.status() != QSettings::NoError) {
+        const QString message = tr("无法写入配置文件（QSettings 状态 %1）").arg(int(s.status()));
+        showConfigFeedback(message, false);
         QMessageBox::critical(this, tr("保存失败"),
-                              tr("无法写入配置文件（QSettings 状态 %1）").arg(int(s.status())));
+                              message);
         return;
     }
 
     QString autoErr;
-    if (!AutoStart::setEnabled(m_autostart->isChecked(), &autoErr)) {
+    const bool autoSaved = AutoStart::setEnabled(m_autostart->isChecked(), &autoErr);
+    if (!autoSaved) {
         onLog(tr("设置开机自启失败：%1").arg(autoErr));
-        m_autostart->setChecked(AutoStart::enabled());
     }
 
     m_cfg = next;
-    m_host->setText(m_cfg.host);
-    m_sources->setText(m_cfg.sources);
-
-    const bool wasActive = m_mgr.running();
+    loadFieldsFromConfig();
+    setDirty(false);
     m_mgr.setConfig(m_cfg);
-    if (wasActive) {
+
+    if (wasActive && runtimeChanged) {
         m_mgr.restart();
         onLog(tr("配置已保存，正在重启 server…"));
+        showConfigFeedback(autoSaved ? tr("已保存，server 正在重启…")
+                                     : tr("已保存并重启 server；但开机自启设置失败：%1").arg(autoErr),
+                           autoSaved);
+    } else if (wasActive) {
+        onLog(tr("配置已保存（仅系统设置变化，无需重启 server）"));
+        showConfigFeedback(autoSaved ? tr("已保存（无需重启 server）")
+                                     : tr("已保存；但开机自启设置失败：%1").arg(autoErr),
+                           autoSaved);
     } else {
-        updateStatusUI(m_mgr.state());
-        updateSubText(m_mgr.state());
         onLog(tr("配置已保存（server 未运行；等待中的自动重启会使用新配置）"));
+        showConfigFeedback(autoSaved ? tr("已保存（server 当前未运行，不会自动启动）")
+                                     : tr("已保存；但开机自启设置失败：%1").arg(autoErr),
+                           autoSaved);
     }
+    updateStatusUI(m_mgr.state());
+    updateSubText(m_mgr.state());
+    updateStatusDetails();
+    updateTrayMenu();
+    refreshHttpsHint();
 }
 
 void MainWindow::onRestoreDefaults()
 {
+    const auto confirm = QMessageBox::question(
+        this, tr("恢复服务器默认"),
+        tr("将把监听地址、端口、音源、严格模式重置为默认值；不影响开机自启与 CA 证书。\n\n确定继续吗？"),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (confirm != QMessageBox::Yes)
+        return;
+
     ServerConfig defaults;
     QSettings s;
     defaults.save(&s);
@@ -565,21 +965,134 @@ void MainWindow::onRestoreDefaults()
         return;
     }
 
+    const bool runtimeChanged = defaults.host != m_cfg.host || defaults.port != m_cfg.port
+                                || defaults.httpsPort != m_cfg.httpsPort || defaults.sources != m_cfg.sources
+                                || defaults.strict != m_cfg.strict;
+    const bool wasActive = m_mgr.running();
     m_cfg = defaults; // 回到默认值（音源留空 = 上游默认）
+    loadFieldsFromConfig();
+    setDirty(false);
+    m_mgr.setConfig(m_cfg);
+    if (wasActive && runtimeChanged) {
+        m_mgr.restart();
+        onLog(tr("已恢复默认配置，正在重启 server…"));
+        showConfigFeedback(tr("已恢复服务器默认配置，server 正在重启…"), true);
+    } else if (wasActive) {
+        onLog(tr("已恢复默认配置（已是默认参数，无需重启 server）"));
+        showConfigFeedback(tr("已恢复服务器默认配置"), true);
+    } else {
+        onLog(tr("已恢复默认配置（server 未运行；等待中的自动重启会使用新配置）"));
+        showConfigFeedback(tr("已恢复服务器默认配置"), true);
+    }
+    updateStatusUI(m_mgr.state());
+    updateSubText(m_mgr.state());
+    updateStatusDetails();
+    updateTrayMenu();
+    refreshHttpsHint();
+}
+
+void MainWindow::loadFieldsFromConfig()
+{
+    if (!m_host)
+        return;
+    m_updatingFields = true;
     m_host->setText(m_cfg.host);
     m_port->setValue(m_cfg.port);
     m_httpsPort->setValue(m_cfg.httpsPort);
-    m_sources->setText(m_cfg.sources);
+    m_sources->setText(m_cfg.normalizedSources());
     m_strict->setChecked(m_cfg.strict);
-    m_mgr.setConfig(m_cfg);
-    if (m_mgr.running()) {
-        m_mgr.restart();
-        onLog(tr("已恢复默认配置，正在重启 server…"));
-    } else {
-        updateStatusUI(m_mgr.state());
-        updateSubText(m_mgr.state());
-        onLog(tr("已恢复默认配置（server 未运行；等待中的自动重启会使用新配置）"));
+    if (m_autostart)
+        m_autostart->setChecked(AutoStart::enabled());
+    m_updatingFields = false;
+    refreshHttpsHint();
+}
+
+void MainWindow::markDirty()
+{
+    if (m_updatingFields)
+        return;
+    setDirty(true);
+}
+
+void MainWindow::setDirty(bool dirty)
+{
+    m_dirty = dirty;
+    if (m_dirtyLabel)
+        m_dirtyLabel->setVisible(dirty);
+}
+
+void MainWindow::showConfigFeedback(const QString &text, bool ok)
+{
+    if (!m_configFeedback)
+        return;
+    const Theme::C c = Theme::isDark() ? Theme::dark() : Theme::light();
+    m_configFeedback->setText(text);
+    m_configFeedback->setStyleSheet(QStringLiteral("color: %1;")
+                                        .arg(QString::fromLatin1(ok ? c.ok : c.err)));
+    m_configFeedback->show();
+    const QString expected = text;
+    QTimer::singleShot(7000, this, [this, expected]() {
+        if (m_configFeedback && m_configFeedback->text() == expected)
+            m_configFeedback->hide();
+    });
+}
+
+void MainWindow::openSourceDialog()
+{
+    SourceDialog dlg(m_cfg.sources, this);
+    if (dlg.exec() == QDialog::Accepted)
+        applySourcesNow(dlg.sources());
+}
+
+void MainWindow::chooseSourcesForForm()
+{
+    if (!m_sources)
+        return;
+    SourceDialog dlg(m_sources->text(), this);
+    if (dlg.exec() == QDialog::Accepted)
+        m_sources->setText(dlg.sources());
+}
+
+void MainWindow::applySourcesNow(const QString &sources)
+{
+    if (m_certBusy) {
+        onLog(tr("证书操作进行中，请稍后再切换音源"));
+        return;
     }
+    ServerConfig next = m_cfg;
+    next.sources = sources;
+    next.sources = next.normalizedSources();
+    if (next.sources == m_cfg.sources) {
+        onLog(tr("音源未变化"));
+        return;
+    }
+
+    QSettings s;
+    next.save(&s);
+    s.sync();
+    if (s.status() != QSettings::NoError) {
+        onLog(tr("切换音源失败：无法写入配置（状态 %1）").arg(int(s.status())));
+        return;
+    }
+
+    const bool wasActive = m_mgr.running();
+    m_cfg = next;
+    if (m_sources) {
+        m_updatingFields = true;
+        m_sources->setText(m_cfg.sources);
+        m_updatingFields = false;
+    }
+    m_mgr.setConfig(m_cfg);
+    if (wasActive) {
+        m_mgr.restart();
+        onLog(tr("音源已切换为 %1，正在重启 server…").arg(sourcesLabel()));
+    } else {
+        onLog(tr("音源已切换为 %1（server 当前未运行）").arg(sourcesLabel()));
+    }
+    updateStatusUI(m_mgr.state());
+    updateSubText(m_mgr.state());
+    updateStatusDetails();
+    updateTrayMenu();
 }
 
 /* ---------- CA 证书 ---------- */
@@ -638,16 +1151,72 @@ bool MainWindow::certificateInstalled() const
 #endif
 }
 
-bool MainWindow::confirmCertInstall(bool needGenerate)
+void MainWindow::refreshCertificateState()
+{
+    m_certInstalled = certificateInstalled();
+    m_certInfo = CertHelpers::readCertificate(findCaCert());
+    if (m_cert && !m_certBusy)
+        m_cert->setChecked(m_certInstalled);
+    refreshHttpsHint();
+    updateStatusDetails();
+}
+
+void MainWindow::refreshHttpsHint()
+{
+    if (!m_httpsHint || !m_httpsPort)
+        return;
+    const Theme::C c = Theme::isDark() ? Theme::dark() : Theme::light();
+    const QString ok = QString::fromLatin1(c.ok);
+    const QString warn = QString::fromLatin1(c.warn);
+    const QString err = QString::fromLatin1(c.err);
+    const QString dim = QString::fromLatin1(c.dim);
+
+    const int port = m_httpsPort->value();
+    const QDateTime now = QDateTime::currentDateTime();
+    const bool hasCertInfo = m_certInfo.ok;
+    const bool expired = hasCertInfo && m_certInfo.notAfter.isValid() && m_certInfo.notAfter <= now;
+    const bool expiring = hasCertInfo && !expired && m_certInfo.notAfter.isValid()
+                          && now.daysTo(m_certInfo.notAfter) < 30;
+    const QString dateText = (hasCertInfo && m_certInfo.notAfter.isValid())
+                                 ? m_certInfo.notAfter.toString(QStringLiteral("yyyy-MM-dd"))
+                                 : QString();
+
+    QString text, color;
+    if (port == 0) {
+        text = m_certInstalled
+                   ? tr("HTTPS 未启用（HTTPS 端口为 0）；CA 已信任，但还需要设置 HTTPS 端口才能拦截 HTTPS 请求。")
+                   : tr("HTTPS 未启用：新版网易云客户端可能要求 HTTPS 拦截。");
+        color = dim;
+    } else if (!m_certInstalled) {
+        text = tr("已设置 HTTPS 端口 %1，但 CA 未受信任：请打开下方“信任 CA 证书”开关。").arg(port);
+        color = warn;
+    } else if (!hasCertInfo) {
+        text = tr("HTTPS 端口 %1，CA 已信任，但未找到 ca.crt，无法核验有效期。").arg(port);
+        color = warn;
+    } else if (expired) {
+        text = tr("CA 证书已过期（%1），请更新 ca.crt 后重新安装。").arg(dateText);
+        color = err;
+    } else if (expiring) {
+        text = tr("HTTPS 已就绪（端口 %1）；CA 证书将于 %2 过期，请及时更新。").arg(port).arg(dateText);
+        color = warn;
+    } else {
+        text = tr("HTTPS 已就绪（端口 %1）；CA 已受信任，有效期至 %2。").arg(port).arg(dateText);
+        color = ok;
+    }
+    m_httpsHint->setText(text);
+    m_httpsHint->setStyleSheet(QStringLiteral("color: %1;").arg(color));
+}
+
+bool MainWindow::confirmCertInstall(bool needGenerate, quint16 httpsPort)
 {
     QString info = tr("将把 UnblockNeteaseMusic 的 CA 证书写入系统根证书信任库，需要管理员权限。\n\n"
                       "风险提示：该 CA 证书由上游以固定文件分发给所有用户，对应的私钥并非仅本机持有。"
                       "信任它意味着持有该私钥的任何人都可能对这台电脑上的 HTTPS 站点进行中间人解密。\n\n"
                       "仅在了解并接受此风险时继续；以后可在本页取消勾选来移除该证书。");
     if (needGenerate) {
-        info += tr("\n\n当前未启用 HTTPS 且缺少 ca.crt：继续后将自动开启 HTTPS 端口 %1、"
-                   "启动 server 生成证书，再请求管理员权限安装。")
-                    .arg(ServerConfig::kDefaultHttpsPort);
+        info += tr("\n\n缺少 ca.crt：继续后将使用 HTTPS 端口 %1、启动 server 生成证书，"
+                   "再请求管理员权限安装。")
+                    .arg(httpsPort);
     }
     QMessageBox box(this);
     box.setIcon(QMessageBox::Warning);
@@ -681,6 +1250,14 @@ void MainWindow::setCertBusy(bool busy)
 {
     m_certBusy = busy;
     m_cert->setEnabled(!busy);
+    if (m_saveBtn)
+        m_saveBtn->setEnabled(!busy);
+    if (m_restoreBtn)
+        m_restoreBtn->setEnabled(!busy);
+    if (m_editSourcesBtn)
+        m_editSourcesBtn->setEnabled(!busy);
+    if (m_sourceSwitchBtn)
+        m_sourceSwitchBtn->setEnabled(!busy);
 }
 
 void MainWindow::launchCertProcess(const QString &program, const QStringList &args)
@@ -707,10 +1284,14 @@ void MainWindow::beginCertInstall(const QString &cert)
 #ifdef Q_OS_WIN
     const QString ps = systemToolPath(QStringLiteral("powershell.exe"));
     const QString certutil = systemToolPath(QStringLiteral("certutil.exe"));
+    const QString subject = QString::fromLatin1(kCertSubjectCn);
     const QString inner = QStringLiteral(
-        "$ErrorActionPreference='Stop'; "
+        "$ErrorActionPreference='Continue'; "
+        "& '%1' -delstore root '%3' | Out-Null; "
+        "& '%1' -user -delstore root '%3' | Out-Null; "
         "& '%1' -addstore -f root '%2' | Out-Null; "
-        "exit $LASTEXITCODE").arg(PowerShell::singleQuote(certutil), PowerShell::singleQuote(cert));
+        "exit $LASTEXITCODE")
+        .arg(PowerShell::singleQuote(certutil), PowerShell::singleQuote(cert), PowerShell::singleQuote(subject));
     onLog(tr("已请求管理员权限安装 CA 证书，请在 UAC 窗口确认…"));
     launchCertProcess(ps, windowsElevationArgs(inner));
 #else
@@ -761,20 +1342,16 @@ void MainWindow::beginCertRemoval()
 void MainWindow::onCertClicked(bool checked)
 {
     if (m_certBusy) {
-        m_cert->setChecked(certificateInstalled());
+        m_cert->setChecked(m_certInstalled);
         return;
     }
 
     if (checked) {
         const QString existing = findCaCert();
-        if (existing.isEmpty() && m_cfg.httpsPort != 0) {
-            onLog(tr("未找到 ca.crt：证书文件需与程序同目录（完整安装包自带）。请解压完整包，或从上游仓库获取 ca.crt 放到程序目录"));
-            m_cert->setChecked(false);
-            return;
-        }
         const bool needGenerate = existing.isEmpty();
-        if (!confirmCertInstall(needGenerate)) {
-            m_cert->setChecked(false);
+        const quint16 generatePort = m_cfg.httpsPort != 0 ? m_cfg.httpsPort : ServerConfig::kDefaultHttpsPort;
+        if (!confirmCertInstall(needGenerate, generatePort)) {
+            m_cert->setChecked(m_certInstalled);
             return;
         }
         if (!existing.isEmpty()) {
@@ -782,19 +1359,25 @@ void MainWindow::onCertClicked(bool checked)
             return;
         }
 
-        // ca.crt 由 server 在启用 HTTPS 后首次启动生成：开启 23333 并启动/重启 server
-        const quint16 previousHttpsPort = m_cfg.httpsPort;
-        m_cfg.httpsPort = ServerConfig::kDefaultHttpsPort;
-        m_httpsPort->setValue(m_cfg.httpsPort);
-        QSettings s;
-        m_cfg.save(&s);
-        s.sync();
-        if (s.status() != QSettings::NoError) {
-            m_cfg.httpsPort = previousHttpsPort;
-            m_httpsPort->setValue(previousHttpsPort);
-            onLog(tr("保存 HTTPS 配置失败，无法生成 ca.crt"));
-            m_cert->setChecked(false);
-            return;
+        // ca.crt 由 server 在 HTTPS 模式下启动后生成：端口为 0 时自动启用默认 HTTPS 端口
+        if (m_cfg.httpsPort == 0) {
+            const quint16 previousHttpsPort = m_cfg.httpsPort;
+            m_cfg.httpsPort = generatePort;
+            m_updatingFields = true;
+            m_httpsPort->setValue(m_cfg.httpsPort);
+            m_updatingFields = false;
+            QSettings s;
+            m_cfg.save(&s);
+            s.sync();
+            if (s.status() != QSettings::NoError) {
+                m_cfg.httpsPort = previousHttpsPort;
+                m_updatingFields = true;
+                m_httpsPort->setValue(previousHttpsPort);
+                m_updatingFields = false;
+                onLog(tr("保存 HTTPS 配置失败，无法生成 ca.crt"));
+                m_cert->setChecked(m_certInstalled);
+                return;
+            }
         }
         m_mgr.setConfig(m_cfg);
         bool launched = true;
@@ -803,12 +1386,16 @@ void MainWindow::onCertClicked(bool checked)
         else
             launched = m_mgr.start();
         if (!launched) {
-            onLog(tr("无法启动 server，不能生成 ca.crt；请先检查 server 是否完整"));
-            m_cert->setChecked(false);
+            onLog(tr("无法启动 server，不能生成 ca.crt：%1").arg(m_mgr.lastError()));
+            m_cert->setChecked(m_certInstalled);
+            updateStatusUI(m_mgr.state());
+            updateSubText(m_mgr.state());
             return;
         }
-        onLog(tr("ca.crt 需 HTTPS 模式生成：已自动启用 HTTPS 端口 %1 并启动 server，等待证书生成…")
+        onLog(tr("ca.crt 需在 HTTPS 模式下启动 server 生成：使用 HTTPS 端口 %1，等待证书生成…")
                   .arg(m_cfg.httpsPort));
+        refreshHttpsHint();
+        updateStatusDetails();
         setCertBusy(true);
         m_certTries = 0;
         if (!m_certPoll) {
@@ -821,7 +1408,7 @@ void MainWindow::onCertClicked(bool checked)
     }
 
     if (!confirmCertRemoval()) {
-        m_cert->setChecked(true);
+        m_cert->setChecked(m_certInstalled);
         return;
     }
     beginCertRemoval();
@@ -856,6 +1443,8 @@ void MainWindow::onCertProcessFinished(int exitCode, QProcess::ExitStatus status
     Q_UNUSED(status)
 
     const bool installed = certificateInstalled();
+    m_certInstalled = installed;
+    m_certInfo = CertHelpers::readCertificate(findCaCert());
     if (m_certInstalling) {
         finishCertOperation(installed
                                 ? tr("CA 证书已安装并确认写入系统信任库")
@@ -873,13 +1462,21 @@ void MainWindow::finishCertOperation(const QString &message)
     if (m_certPoll)
         m_certPoll->stop();
     setCertBusy(false);
-    m_cert->setChecked(certificateInstalled());
+    refreshCertificateState();
+    const bool success = m_certInstalling ? m_certInstalled : !m_certInstalled;
+    showConfigFeedback(message, success);
 }
 
 /* ---------- 日志与状态 ---------- */
 void MainWindow::onLog(const QString &line)
 {
+    const int oldValue = m_log->verticalScrollBar()->value();
     m_log->appendPlainText(line);
+    if (m_logAutoScroll)
+        m_log->verticalScrollBar()->setValue(m_log->verticalScrollBar()->maximum());
+    else
+        m_log->verticalScrollBar()->setValue(oldValue);
+    appendLogFile(line);
     qInfo("%s", qUtf8Printable(line));
 }
 
@@ -887,6 +1484,7 @@ void MainWindow::onStateChanged(ServerManager::State state)
 {
     updateStatusUI(state);
     updateSubText(state);
+    updateStatusDetails();
 }
 
 void MainWindow::closeEvent(QCloseEvent *e)
@@ -894,8 +1492,30 @@ void MainWindow::closeEvent(QCloseEvent *e)
     if (!m_quitting && QSystemTrayIcon::isSystemTrayAvailable()) {
         hide(); // 关窗缩托盘，server 继续跑
         e->ignore();
+        QSettings s;
+        if (!s.value(QStringLiteral("ui/trayHintShown"), false).toBool()) {
+            s.setValue(QStringLiteral("ui/trayHintShown"), true);
+            if (m_tray) {
+                m_tray->showMessage(tr("UNMDesk"),
+                                    tr("程序已最小化到托盘，server 仍在后台运行。双击托盘图标可重新打开。"),
+                                    QSystemTrayIcon::Information, 5000);
+            }
+        }
         return;
     }
+    if (m_dirty) {
+        const auto answer = QMessageBox::question(
+            this, tr("未保存的更改"),
+            tr("配置页有未保存的更改，退出将丢弃这些修改。\n\n确定退出吗？"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            e->ignore();
+            return;
+        }
+        setDirty(false);
+    }
     m_mgr.stop();
+    if (m_logFile.isOpen())
+        m_logFile.close();
     e->accept();
 }

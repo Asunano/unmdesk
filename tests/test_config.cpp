@@ -229,13 +229,13 @@ void ConfigTest::desktopExecQuoting()
     QCOMPARE(AutoStart::desktopExecQuote(QStringLiteral("/home/a\"b/UNMDesk")),
              QStringLiteral("\"/home/a\\\"b/UNMDesk\""));
     const QString entry = AutoStart::buildDesktopEntry(QStringLiteral("/home/my apps/UNMDesk"));
-    QVERIFY(entry.contains(QStringLiteral("Exec=\"/home/my apps/UNMDesk\"\n")));
+    QVERIFY(entry.contains(QStringLiteral("Exec=\"/home/my apps/UNMDesk\" --minimized\n")));
 }
 
 void ConfigTest::windowsRunValue()
 {
     QCOMPARE(AutoStart::buildWindowsRunValue(QStringLiteral("C:\\Program Files\\UNMDesk\\UNMDesk.exe")),
-             QStringLiteral("\"C:\\Program Files\\UNMDesk\\UNMDesk.exe\""));
+             QStringLiteral("\"C:\\Program Files\\UNMDesk\\UNMDesk.exe\" --minimized"));
 }
 
 QTEST_GUILESS_MAIN(ConfigTest)

@@ -50,6 +50,11 @@ QPushButton#themeBtn {
     padding: 9px 14px; text-align: left; color: %dim%; font-size: 12.5px;
 }
 QPushButton#themeBtn:hover { color: %text%; border-color: %accent%; }
+QPushButton#sideLink {
+    background: transparent; border: none; padding: 6px 4px; text-align: left;
+    color: %dim%; font-size: 12px;
+}
+QPushButton#sideLink:hover { color: %text%; }
 
 /* 状态页（badge/power 的颜色随状态变化，由 updateStatusUI 内联设置） */
 QLabel#badge {
@@ -65,6 +70,16 @@ QLabel#sub { color: %dim%; font-size: 12px; }
 QPushButton#power {
     border-radius: 44px; font-size: 28px; font-weight: 700;
 }
+QWidget#statusCard { background: %surface%; border: 1px solid %line%; border-radius: 14px; }
+QLabel#statusRow { font-size: 12.5px; }
+QLabel#statusError { font-size: 12.5px; }
+QPushButton#miniBtn {
+    background: %surface%; border: 1px solid %line%; border-radius: 8px;
+    padding: 5px 12px; color: %dim%; font-size: 12px;
+}
+QPushButton#miniBtn:hover { color: %text%; border-color: %accent%; }
+QPushButton#miniBtn:disabled { color: %dim%; background: %surfaceHi%; border-color: %line%; }
+QPushButton#miniBtn:checked { color: %accent%; border-color: %accent%; background: %accentDim%; }
 
 /* 日志页 */
 QPlainTextEdit#logView {
@@ -81,6 +96,13 @@ QLineEdit, QSpinBox { background: %surfaceHi%; border: 1px solid %line%;
     border-radius: 8px; padding: 8px 12px; color: %text%; font-size: 13px; }
 QLineEdit:focus, QSpinBox:focus { border-color: %accent%; }
 QLabel#section { color: %dim%; font-size: 12px; font-weight: 600; letter-spacing: 1px; }
+QLabel#hintLabel { color: %dim%; font-size: 12px; }
+QLabel#dirtyLabel { color: #F5C46B; font-size: 12px; }
+QComboBox, QListWidget {
+    background: %surfaceHi%; border: 1px solid %line%; border-radius: 8px;
+    padding: 4px 8px; color: %text%; font-size: 13px;
+}
+QListWidget::item { padding: 4px 6px; }
 
 QPushButton#sbtn {
     background: %surfaceHi%; border: 1px solid %line%; border-radius: 9px;

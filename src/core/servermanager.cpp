@@ -4,6 +4,13 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QHostAddress>
+#include <QTcpServer>
+
+namespace
+{
+constexpr int kReadyTimeoutMs = 12000;
+}
 
 ServerManager::ServerManager(QObject *parent)
     : QObject(parent)
@@ -13,11 +20,14 @@ ServerManager::ServerManager(QObject *parent)
         if (m_state == State::Stopped)
             launchProcess();
     });
+    m_readyTimer.setSingleShot(true);
+    connect(&m_readyTimer, &QTimer::timeout, this, &ServerManager::handleReadyTimeout);
 }
 
 ServerManager::~ServerManager()
 {
     m_restartTimer.stop();
+    m_readyTimer.stop();
     if (m_proc) {
         QProcess *proc = m_proc;
         m_proc = nullptr;
@@ -43,7 +53,17 @@ bool ServerManager::findProgram()
 
     const QDir appDir(QCoreApplication::applicationDirPath());
 
-    // 形态一：server 目录（app.js + node）
+    // 形态一：优先使用预编译 bundle / 独立可执行文件（不依赖外部 Node）
+    for (const QFileInfo &entry :
+         appDir.entryInfoList(QStringList { QStringLiteral("unblock*.exe"), QStringLiteral("unblock*") },
+                              QDir::Files | QDir::Executable)) {
+        m_program = entry.filePath();
+        m_args.clear();
+        m_desc = entry.fileName();
+        return true;
+    }
+
+    // 形态二：server 目录（app.js + node）
     const QStringList dirFilters { QStringLiteral("unblock*"), QStringLiteral("server*") };
     for (const QFileInfo &entry :
          appDir.entryInfoList(dirFilters, QDir::Dirs | QDir::NoDotAndDotDot)) {
@@ -55,16 +75,6 @@ bool ServerManager::findProgram()
             m_desc = QStringLiteral("node + %1/app.js").arg(dir.dirName());
             return true;
         }
-    }
-
-    // 形态二：上游预编译 bundle / 独立可执行文件
-    for (const QFileInfo &entry :
-         appDir.entryInfoList(QStringList { QStringLiteral("unblock*.exe"), QStringLiteral("unblock*") },
-                              QDir::Files | QDir::Executable)) {
-        m_program = entry.filePath();
-        m_args.clear();
-        m_desc = entry.fileName();
-        return true;
     }
 
     return false;
@@ -91,6 +101,7 @@ bool ServerManager::start()
     m_restartTimer.stop();
     m_pendingStart = false;
     m_failCount = 0;
+    m_lastError.clear();
     return launchProcess();
 }
 
@@ -100,10 +111,12 @@ void ServerManager::restart()
         m_restartTimer.stop();
         m_pendingStart = false;
         m_failCount = 0;
+        m_lastError.clear();
         launchProcess();
         return;
     }
     m_failCount = 0;
+    m_lastError.clear();
     m_pendingStart = true;
     if (m_state == State::Stopping)
         return; // 已在停止中，旧进程结束后自动按最新配置启动
@@ -113,7 +126,9 @@ void ServerManager::restart()
 void ServerManager::stop()
 {
     m_restartTimer.stop();
+    m_readyTimer.stop();
     m_pendingStart = false;
+    m_lastError.clear();
     if (m_state == State::Stopped || m_state == State::Stopping)
         return;
     stopInternal();
@@ -122,6 +137,7 @@ void ServerManager::stop()
 void ServerManager::stopInternal()
 {
     m_restartTimer.stop();
+    m_readyTimer.stop();
     if (m_state == State::Stopped || m_state == State::Stopping)
         return;
 
@@ -132,6 +148,7 @@ void ServerManager::stopInternal()
         return;
     }
     proc->setProperty("userStop", true); // 标志挂在进程上，不污染后续新进程
+    m_readyConfirmed = false;
     setState(State::Stopping);
 #ifdef Q_OS_WIN
     // Windows 上 terminate() 对无窗口控制台程序无效（只投递 WM_CLOSE），直接强杀；
@@ -153,7 +170,15 @@ bool ServerManager::launchProcess()
         return true;
 
     if (m_program.isEmpty() && !findProgram()) {
-        emit log(QStringLiteral("未找到 UnblockNeteaseMusic server（unblock*/server* 目录或可执行文件），无法启动"));
+        m_lastError = QStringLiteral("未找到 UnblockNeteaseMusic server（unblock* 可执行文件或含 app.js 的 server 目录）");
+        emit log(m_lastError);
+        return false;
+    }
+
+    const QString portError = checkPortsAvailable();
+    if (!portError.isEmpty()) {
+        m_lastError = portError;
+        emit log(portError);
         return false;
     }
 
@@ -176,6 +201,9 @@ bool ServerManager::launchProcess()
     });
 
     m_logBuffer.clear();
+    m_runtimeErrorHint.clear();
+    m_lastError.clear();
+    m_readyConfirmed = false;
     m_proc = proc;
     m_startedAt = 0;
     setState(State::Starting);
@@ -188,9 +216,81 @@ void ServerManager::onProcessStarted(QProcess *proc)
 {
     if (proc != m_proc)
         return;
+    if (m_state == State::Starting) {
+        m_readyConfirmed = false;
+        m_readyTimer.start(kReadyTimeoutMs);
+    }
+}
+
+void ServerManager::markReady(bool confirmed)
+{
+    if (m_state != State::Starting || !m_proc)
+        return;
+    m_readyTimer.stop();
+    m_readyConfirmed = confirmed;
     m_startedAt = QDateTime::currentMSecsSinceEpoch();
-    if (m_state == State::Starting)
-        setState(State::Running);
+    if (confirmed)
+        m_lastError.clear();
+    setState(State::Running);
+}
+
+void ServerManager::handleReadyTimeout()
+{
+    if (m_state != State::Starting || !m_proc)
+        return;
+    markReady(false);
+    emit log(QStringLiteral("提示：server 进程仍在运行，但 %1s 内未检测到监听就绪日志，请查看日志确认端口状态")
+                 .arg(kReadyTimeoutMs / 1000));
+}
+
+void ServerManager::handleOutputLine(const QString &line)
+{
+    emit log(line);
+    if (line.contains(QStringLiteral("Server running @"))) {
+        if (m_state == State::Starting)
+            markReady(true);
+    }
+    if (line.contains(QStringLiteral("EADDRINUSE"), Qt::CaseInsensitive)
+        || line.contains(QStringLiteral("address already in use"), Qt::CaseInsensitive)) {
+        m_runtimeErrorHint = QStringLiteral("端口被占用，请更换端口后重试");
+    } else if (line.contains(QStringLiteral("Please check the availability of match sources"))) {
+        m_runtimeErrorHint = QStringLiteral("没有可用音源，请调整音源设置");
+    }
+}
+
+QString ServerManager::checkPortsAvailable() const
+{
+    const auto checkOne = [](const QString &rawHost, quint16 port) -> QString {
+        if (port == 0)
+            return QString();
+        QHostAddress addr;
+        const QString h = rawHost.trimmed();
+        if (h.isEmpty() || h.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0)
+            addr = QHostAddress::LocalHost;
+        else if (h == QLatin1String("0.0.0.0"))
+            addr = QHostAddress::AnyIPv4;
+        else if (h == QLatin1String("::"))
+            addr = QHostAddress::AnyIPv6;
+        else if (h == QLatin1String("::1"))
+            addr = QHostAddress::LocalHostIPv6;
+        else if (!addr.setAddress(h))
+            return QString(); // 主机名无法可靠预检，交给 server 自己绑定
+        QTcpServer probe;
+        if (!probe.listen(addr, port))
+            return QStringLiteral("端口 %1 无法监听（可能已被占用）：%2").arg(port).arg(probe.errorString());
+        probe.close();
+        return QString();
+    };
+
+    QString err = checkOne(m_cfg.host, m_cfg.port);
+    if (!err.isEmpty())
+        return QStringLiteral("HTTP %1").arg(err);
+    if (m_cfg.httpsPort > 0) {
+        err = checkOne(m_cfg.host, m_cfg.httpsPort);
+        if (!err.isEmpty())
+            return QStringLiteral("HTTPS %1").arg(err);
+    }
+    return QString();
 }
 
 void ServerManager::drainOutput(QProcess *proc)
@@ -205,7 +305,7 @@ void ServerManager::drainOutput(QProcess *proc)
         if (line.endsWith('\r'))
             line.chop(1);
         if (!line.isEmpty())
-            emit log(QString::fromUtf8(line));
+            handleOutputLine(QString::fromUtf8(line));
     }
 }
 
@@ -218,7 +318,7 @@ void ServerManager::flushOutput()
     if (line.endsWith('\r'))
         line.chop(1);
     if (!line.isEmpty())
-        emit log(QString::fromUtf8(line));
+        handleOutputLine(QString::fromUtf8(line));
 }
 
 void ServerManager::onProcessError(QProcess *proc, QProcess::ProcessError error)
@@ -244,6 +344,9 @@ void ServerManager::handleStartFailure(QProcess *proc)
     if (proc != m_proc)
         return;
     const bool userStop = proc->property("userStop").toBool();
+    const QString errorText = proc->errorString();
+    m_readyTimer.stop();
+    m_readyConfirmed = false;
     m_proc = nullptr;
     m_startedAt = 0;
     m_logBuffer.clear();
@@ -258,6 +361,7 @@ void ServerManager::handleStartFailure(QProcess *proc)
         }
         return;
     }
+    m_lastError = QStringLiteral("server 无法启动：%1").arg(errorText);
     ++m_failCount;
     scheduleRestart();
 }
@@ -267,6 +371,8 @@ void ServerManager::onProcessFinished(QProcess *proc, int exitCode, QProcess::Ex
     if (proc != m_proc)
         return;
 
+    m_readyTimer.stop();
+    m_readyConfirmed = false;
     drainOutput(proc);
     flushOutput();
     const bool userStop = proc->property("userStop").toBool();
@@ -276,6 +382,15 @@ void ServerManager::onProcessFinished(QProcess *proc, int exitCode, QProcess::Ex
         emit log(QStringLiteral("server 已退出 (exit=%1, %2)")
                      .arg(exitCode)
                      .arg(status == QProcess::CrashExit ? QStringLiteral("crash") : QStringLiteral("normal")));
+        if (status != QProcess::CrashExit) {
+            m_lastError = m_runtimeErrorHint.isEmpty()
+                              ? QStringLiteral("server 已退出（exit=%1），详情见日志").arg(exitCode)
+                              : m_runtimeErrorHint;
+        } else {
+            m_lastError = m_runtimeErrorHint.isEmpty()
+                              ? QStringLiteral("server 异常退出（exit=%1）").arg(exitCode)
+                              : m_runtimeErrorHint;
+        }
     }
     m_proc = nullptr;
     proc->deleteLater();
@@ -313,12 +428,21 @@ void ServerManager::scheduleRestart()
     if (m_state != State::Stopped)
         return;
     if (m_failCount >= 8) {
-        emit log(QStringLiteral("server 连续失败 %1 次，已停止自动重启，请检查配置或 server 文件").arg(m_failCount));
+        const QString message = QStringLiteral("server 连续失败 %1 次，已停止自动重启，请检查配置或 server 文件").arg(m_failCount);
+        m_lastError = message;
+        emit log(message);
         m_failCount = 0;
         return;
     }
     // 第 1 次失败 → 1s，第 2 次 → 2s，…，第 7 次 → 60s 封顶
     const int delay = qMin(1000 * (1 << (m_failCount - 1)), 60000);
     emit log(QStringLiteral("%1ms 后自动重启（连续失败第 %2 次）").arg(delay).arg(m_failCount));
+    const QString reason = m_lastError.isEmpty()
+                               ? QStringLiteral("server 启动失败")
+                               : m_lastError;
+    m_lastError = QStringLiteral("%1；%2s 后自动重启（连续失败第 %3 次）")
+                      .arg(reason)
+                      .arg(delay / 1000)
+                      .arg(m_failCount);
     m_restartTimer.start(delay);
 }

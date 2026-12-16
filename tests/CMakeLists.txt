@@ -25,7 +25,7 @@ add_executable(test_servermanager
     "${CMAKE_SOURCE_DIR}/src/core/servermanager.cpp"
     "${CMAKE_SOURCE_DIR}/src/core/servermanager.h"
 )
-target_link_libraries(test_servermanager PRIVATE Qt6::Test Qt6::Core)
+target_link_libraries(test_servermanager PRIVATE Qt6::Test Qt6::Core Qt6::Network)
 target_include_directories(test_servermanager PRIVATE "${CMAKE_SOURCE_DIR}/src")
 add_dependencies(test_servermanager unblock_fake)
 add_test(NAME servermanager COMMAND test_servermanager)
