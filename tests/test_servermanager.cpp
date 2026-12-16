@@ -178,6 +178,8 @@ void ServerManagerTest::startsAndParsesBufferedUtf8Logs()
 
     mgr.stop();
     QTRY_COMPARE_WITH_TIMEOUT(int(mgr.state()), int(ServerManager::State::Stopped), kWaitMs);
+    QVERIFY(logs.contains(QStringLiteral("server 已停止")));
+    QVERIFY(!logs.contains(QStringLiteral("crash")));
 }
 
 void ServerManagerTest::normalExitDoesNotRestart()

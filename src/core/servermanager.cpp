@@ -133,12 +133,18 @@ void ServerManager::stopInternal()
     }
     proc->setProperty("userStop", true); // 标志挂在进程上，不污染后续新进程
     setState(State::Stopping);
+#ifdef Q_OS_WIN
+    // Windows 上 terminate() 对无窗口控制台程序无效（只投递 WM_CLOSE），直接强杀；
+    // 否则停止要空等 2 秒，并会以 Qt 的 0xf291 强杀退出码刷出误导性的 crash 日志
+    proc->kill();
+#else
     proc->terminate();
-    // 异步等待，2s 后仍活着才强杀（Windows 上 terminate 对无窗口控制台程序无效）
+    // 异步等待，2s 后仍活着才强杀
     QTimer::singleShot(2000, proc, [proc]() {
         if (proc->state() != QProcess::NotRunning)
             proc->kill();
     });
+#endif
 }
 
 bool ServerManager::launchProcess()
@@ -219,9 +225,16 @@ void ServerManager::onProcessError(QProcess *proc, QProcess::ProcessError error)
 {
     if (proc != m_proc)
         return;
-    emit log(QStringLiteral("进程错误(%1): %2").arg(int(error)).arg(proc->errorString()));
-    if (error == QProcess::FailedToStart)
+    const bool userStop = proc->property("userStop").toBool();
+    if (error == QProcess::FailedToStart) {
+        if (!userStop)
+            emit log(QStringLiteral("进程错误(%1): %2").arg(int(error)).arg(proc->errorString()));
         handleStartFailure(proc);
+        return;
+    }
+    if (userStop)
+        return; // 主动停止/强杀产生的 Crashed 等错误不是异常
+    emit log(QStringLiteral("进程错误(%1): %2").arg(int(error)).arg(proc->errorString()));
 }
 
 void ServerManager::handleStartFailure(QProcess *proc)
@@ -257,14 +270,19 @@ void ServerManager::onProcessFinished(QProcess *proc, int exitCode, QProcess::Ex
     drainOutput(proc);
     flushOutput();
     const bool userStop = proc->property("userStop").toBool();
-    emit log(QStringLiteral("server 已退出 (exit=%1, %2)")
-                 .arg(exitCode)
-                 .arg(status == QProcess::CrashExit ? QStringLiteral("crash") : QStringLiteral("normal")));
+    if (userStop) {
+        emit log(QStringLiteral("server 已停止"));
+    } else {
+        emit log(QStringLiteral("server 已退出 (exit=%1, %2)")
+                     .arg(exitCode)
+                     .arg(status == QProcess::CrashExit ? QStringLiteral("crash") : QStringLiteral("normal")));
+    }
     m_proc = nullptr;
     proc->deleteLater();
     setState(State::Stopped);
 
     if (userStop) {
+        m_startedAt = 0;
         if (m_pendingStart) {
             m_pendingStart = false;
             launchProcess(); // restart()/stop 期间 start() 的后半段

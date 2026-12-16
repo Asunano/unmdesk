@@ -4,7 +4,6 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QClipboard>
-#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -17,10 +16,10 @@
 #include <QMouseEvent>
 #include <QSettings>
 #include <QSpinBox>
-#include <QSslCertificate>
 #include <QStandardPaths>
 #include <QVBoxLayout>
 
+#include "core/certhelpers.h"
 #include "core/powershell.h"
 #include "gui/autostart.h"
 #include "gui/icons.h"
@@ -59,16 +58,6 @@ QStringList windowsElevationArgs(const QString &innerScript)
 }
 #endif
 
-// 本地 ca.crt 的 SHA-1 指纹（与 Windows 证书库里的证书指纹一致）
-QString caFingerprint(const QString &certPath)
-{
-    if (certPath.isEmpty())
-        return QString();
-    const QList<QSslCertificate> certs = QSslCertificate::fromPath(certPath, QSsl::Pem);
-    if (certs.isEmpty() || certs.first().isNull())
-        return QString();
-    return QString::fromLatin1(certs.first().digest(QCryptographicHash::Sha1));
-}
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent)
@@ -615,17 +604,25 @@ QString MainWindow::findCaCert() const
 bool MainWindow::certificateInstalled() const
 {
 #ifdef Q_OS_WIN
-    const QString fingerprint = caFingerprint(findCaCert());
+    const QString fingerprint = CertHelpers::sha1Fingerprint(findCaCert());
     const QString id = fingerprint.isEmpty() ? QString::fromLatin1(kCertSubjectCn) : fingerprint;
-    QProcess p;
-    p.start(systemToolPath(QStringLiteral("certutil.exe")),
-            QStringList { QStringLiteral("-verifystore"), QStringLiteral("Root"), id });
-    if (!p.waitForFinished(5000)) {
-        p.kill();
-        p.waitForFinished(1000);
-        return false;
-    }
-    return p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+    const QString certutil = systemToolPath(QStringLiteral("certutil.exe"));
+    const auto inStore = [&](bool currentUser) {
+        QProcess p;
+        QStringList args;
+        if (currentUser)
+            args << QStringLiteral("-user");
+        args << QStringLiteral("-verifystore") << QStringLiteral("Root") << id;
+        p.start(certutil, args);
+        if (!p.waitForFinished(5000)) {
+            p.kill();
+            p.waitForFinished(1000);
+            return false;
+        }
+        return p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+    };
+    // 本程序安装到本机 Root，但用户可能手工导入过当前用户 Root；两处都算已信任
+    return inStore(false) || inStore(true);
 #else
     const QString installed = QString::fromLatin1(kLinuxCertPath);
     QFile installedFile(installed);
@@ -738,12 +735,14 @@ void MainWindow::beginCertRemoval()
 #ifdef Q_OS_WIN
     const QString ps = systemToolPath(QStringLiteral("powershell.exe"));
     const QString certutil = systemToolPath(QStringLiteral("certutil.exe"));
-    const QString fingerprint = caFingerprint(findCaCert());
+    const QString fingerprint = CertHelpers::sha1Fingerprint(findCaCert());
     const QString target = fingerprint.isEmpty() ? QString::fromLatin1(kCertSubjectCn) : fingerprint;
+    const QString quotedTarget = PowerShell::singleQuote(target);
     const QString inner = QStringLiteral(
-        "$ErrorActionPreference='Stop'; "
-        "& '%1' -delstore root '%2' | Out-Null; "
-        "exit $LASTEXITCODE").arg(PowerShell::singleQuote(certutil), PowerShell::singleQuote(target));
+        "$ErrorActionPreference='Continue'; $rc=1; "
+        "& '%1' -delstore root '%2' | Out-Null; if ($LASTEXITCODE -eq 0) { $rc=0 }; "
+        "& '%1' -user -delstore root '%2' | Out-Null; if ($LASTEXITCODE -eq 0) { $rc=0 }; "
+        "exit $rc").arg(PowerShell::singleQuote(certutil), quotedTarget);
     onLog(tr("已请求管理员权限移除 CA 证书，请在 UAC 窗口确认…"));
     launchCertProcess(ps, windowsElevationArgs(inner));
 #else
