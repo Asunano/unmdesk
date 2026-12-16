@@ -83,10 +83,11 @@ bool ServerManager::start()
         emit log(QStringLiteral("server 已退出 (exit=%1, %2)")
                      .arg(code)
                      .arg(st == QProcess::CrashExit ? QStringLiteral("crash") : QStringLiteral("normal")));
+        const bool userStop = proc->property("userStop").toBool();
         proc->deleteLater();
         if (m_proc == proc)
             m_proc = nullptr;
-        onFinished(code, st);
+        onFinished(code, st, userStop);
     });
 
     connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError e) {
@@ -105,32 +106,42 @@ bool ServerManager::start()
 
 void ServerManager::restart()
 {
-    stop();
+    // 异步：stop → finished 回调里再按新配置拉起，绝不阻塞 UI 线程
     m_failCount = 0;
-    start();
+    if (m_proc) {
+        m_pendingStart = true;
+        stop();
+    } else {
+        start();
+    }
 }
 
 void ServerManager::stop()
 {
     m_restartTimer.stop(); // 主动停止不触发退避重启
-    m_userStop = true;
     if (!m_proc)
         return;
     auto *proc = m_proc;
     m_proc = nullptr;
+    proc->setProperty("userStop", true); // 标志挂在进程上，不污染后续新进程
     proc->terminate();
-    if (!proc->waitForFinished(3000))
-        proc->kill();
+    // 异步等待，2s 后仍活着才强杀（Windows 上 terminate 对无窗口控制台程序无效）
+    QTimer::singleShot(2000, proc, [proc]() {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+    });
 }
 
-void ServerManager::onFinished(int, QProcess::ExitStatus status)
+void ServerManager::onFinished(int, QProcess::ExitStatus status, bool userStop)
 {
     // Windows 上 server 是无窗口控制台程序，terminate()（投递 WM_CLOSE）无效，
     // 最终靠 kill()（TerminateProcess）结束 → 表现为 CrashExit。
-    // 因此不能用 status 区分用户停止和真崩溃，必须用 m_userStop 标志。
-    if (m_userStop) {
-        m_userStop = false;
-        m_failCount = 0;
+    // 因此不能用 status 区分用户停止和真崩溃，必须看进程上的 userStop 标志。
+    if (userStop) {
+        if (m_pendingStart) {
+            m_pendingStart = false;
+            start(); // restart() 的后半段
+        }
         return;
     }
     if (status != QProcess::CrashExit)

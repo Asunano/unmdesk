@@ -29,7 +29,7 @@ signals:
 
 private:
     bool findProgram();
-    void onFinished(int exitCode, QProcess::ExitStatus status);
+    void onFinished(int exitCode, QProcess::ExitStatus status, bool userStop);
     void scheduleRestart();
 
     ServerConfig m_cfg;
@@ -40,5 +40,5 @@ private:
     QTimer m_restartTimer;
     int m_failCount = 0;
     qint64 m_startedAt = 0;
-    bool m_userStop = false; // 用户主动停止时，禁用崩溃退避重启
+    bool m_pendingStart = false; // restart() 异步链：stop 完成后自动按新配置拉起
 };

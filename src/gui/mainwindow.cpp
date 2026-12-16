@@ -454,13 +454,48 @@ void MainWindow::onInstallCert(bool checked)
 void MainWindow::installCertNow(const QString &cert)
 {
 #ifdef Q_OS_WIN
-    // certutil 需要管理员权限，通过 PowerShell 提权拉起；结果无法回收，写日志提示
-    const QString cmd = QStringLiteral(
-                            "Start-Process certutil -Verb RunAs -ArgumentList '-addstore','-f','root','%1'")
-                            .arg(cert);
-    const bool ok = QProcess::startDetached(QStringLiteral("powershell"), {QStringLiteral("-Command"), cmd});
-    onLog(ok ? tr("已请求管理员权限安装证书，请在弹出的 UAC 窗口中确认")
-             : tr("无法启动提权安装程序"));
+    // certutil 需要管理员权限：非提权 powershell 里用 Start-Process -Verb RunAs
+    // 拉起提权 powershell；内层脚本走 EncodedCommand 避开嵌套引号问题。
+    // 提权窗口内打印结果并等待按键（否则黑框一闪而过，成败都看不见）。
+    const QString inner = QStringLiteral(
+        "certutil -addstore -f root '%1'; "
+        "Write-Host ''; "
+        "if ($LASTEXITCODE -eq 0) { Write-Host '== 证书安装成功 ==' -ForegroundColor Green } "
+        "else { Write-Host '== 证书安装失败，请截图反馈 ==' -ForegroundColor Red }; "
+        "Write-Host ''; "
+        "Read-Host '按回车键关闭窗口' | Out-Null").arg(cert);
+    const QByteArray b64 = QString::fromUtf16(
+                               reinterpret_cast<const char16_t *>(inner.utf16()), inner.size())
+                               .toUtf8()
+                               .toBase64();
+    const QString outer = QStringLiteral(
+        "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-EncodedCommand','%1'")
+        .arg(QString::fromLatin1(b64));
+    const bool ok = QProcess::startDetached(QStringLiteral("powershell"),
+                                            {QStringLiteral("-NoProfile"), QStringLiteral("-Command"), outer});
+    if (ok) {
+        onLog(tr("已弹出 UAC 提权窗口，请确认；结果窗口会显示安装成败"));
+        // 4 秒后从证书库侧面验证（验证不需要提权）
+        QTimer::singleShot(4000, this, [this]() {
+            QProcess p;
+            p.start(QStringLiteral("certutil"),
+                    {QStringLiteral("-verifystore"), QStringLiteral("Root"),
+                     QStringLiteral("UnblockNeteaseMusic")});
+            if (!p.waitForFinished(5000))
+                return;
+            const QString out = QString::fromLocal8Bit(p.readAllStandardOutput());
+            if (out.contains(QStringLiteral("dwErrorStatus=0"), Qt::CaseInsensitive)) {
+                onLog(tr("证书已确认写入系统信任库（Root）"));
+                m_cert->setChecked(true);
+            } else {
+                onLog(tr("证书库中未查到 UnblockNeteaseMusic CA：UAC 被取消或安装失败，请重试"));
+                m_cert->setChecked(false);
+            }
+        });
+    } else {
+        onLog(tr("无法启动提权安装程序"));
+        m_cert->setChecked(false);
+    }
 #else
     const bool ok = QProcess::startDetached(QStringLiteral("pkexec"),
                                             {QStringLiteral("cp"), cert,
