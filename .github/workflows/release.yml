@@ -4,21 +4,20 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布到的已存在 tag（例如 v0.1.8）'
+        required: true
+        type: string
+
+# 只给 release job 写权限；手动触发时 Release 必须落在显式 tag 上
+permissions:
+  contents: read
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            name: linux-x64
-            pkg: scripts/package-linux.sh
-          - os: windows-2022
-            name: win-x64
-            pkg: ''
-    runs-on: ${{ matrix.os }}
-    name: Build (${{ matrix.name }})
+    runs-on: windows-2022
+    name: Build (win-x64)
     steps:
       - uses: actions/checkout@v4
 
@@ -34,39 +33,43 @@ jobs:
       - name: Build
         run: cmake --build build --config Release
 
-      - name: Package (windows)
-        if: runner.os == 'Windows'
+      - name: Test
         shell: pwsh
         run: |
-          scripts/package-windows.ps1 -Version ${{ github.ref_name }} -ServerVersion v0.29.0
-          scripts/package-windows.ps1 -Version ${{ github.ref_name }} -UiOnly
+          cd build
+          ctest -C Release --output-on-failure
 
-      - name: Package (linux)
-        if: runner.os == 'Linux'
+      - name: Package (windows)
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.tag || github.ref_name }}
+          UNMDESK_SERVER_SHA256: ${{ vars.UNMDESK_SERVER_SHA256 }}
+          UNMDESK_CA_SHA256: ${{ vars.UNMDESK_CA_SHA256 }}
         run: |
-          sudo apt-get update && sudo apt-get install -y unzip
-          scripts/package-linux.sh ${{ github.ref_name }} v0.29.0
+          scripts/package-windows.ps1 -Version $env:VERSION
+          scripts/package-windows.ps1 -Version $env:VERSION -UiOnly
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: unmdesk-${{ matrix.name }}
+          name: unmdesk-win-x64
           path: |
             unmdesk-*.zip
-            unmdesk-*.tar.gz
 
   release:
     needs: build
+    if: github.ref_type == 'tag' || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          merge-multiple: true
+          name: unmdesk-win-x64
           path: assets
 
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: assets/*
           generate_release_notes: true

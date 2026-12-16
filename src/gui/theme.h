@@ -1,10 +1,11 @@
 #pragma once
 
-#include <QString>
-#include <QColor>
-#include <QStyleFactory>
 #include <QApplication>
+#include <QColor>
+#include <QPalette>
 #include <QSettings>
+#include <QString>
+#include <QStyleFactory>
 
 // 双主题（深/浅）。颜色成对集中在此，QSS 由同一模板生成。
 namespace Theme
@@ -12,30 +13,25 @@ namespace Theme
 struct C
 {
     const char *bg, *side, *surface, *surfaceHi, *line, *text, *dim,
-               *accent, *accentDim, *ok, *err, *warn, *glowOk, *heroTint;
+               *accent, *accentDim, *ok, *err, *warn, *glowOk;
 };
 
 inline C dark()
 {
     return {"#16161C", "#121218", "#1E1F26", "#2A2B34", "#30313B",
             "#E7E5EE", "#9592A4", "#B69DFF", "#3E3358",
-            "#7BD88F", "#F28B82", "#F5C46B", "rgba(123,216,143,0.22)", "#1A1C2E"};
+            "#7BD88F", "#F28B82", "#F5C46B", "rgba(123,216,143,0.22)"};
 }
 inline C light()
 {
     return {"#F7F6FA", "#EFEDF5", "#FFFFFF", "#ECEAF2", "#DDD9E6",
             "#1C1B22", "#6E6B7B", "#6D4FC2", "#E4DBF8",
-            "#1B9A55", "#C74E42", "#C99132", "rgba(27,154,85,0.18)", "#F0EDF8"};
-}
-
-inline QString sub(const char *key, const C &c)
-{
-    return QColor(c.bg).name(); // 占位，实际替换见 qss()
+            "#1B9A55", "#C74E42", "#C99132", "rgba(27,154,85,0.18)"};
 }
 
 inline QString qss(const C &c)
 {
-    QString t = QStringLiteral(R"(
+    return QStringLiteral(R"(
 QMainWindow, QDialog { background: %bg%; }
 QWidget { color: %text%; font-size: 13px; }
 
@@ -55,13 +51,9 @@ QPushButton#themeBtn {
 }
 QPushButton#themeBtn:hover { color: %text%; border-color: %accent%; }
 
-/* 状态页 */
+/* 状态页（badge/power 的颜色随状态变化，由 updateStatusUI 内联设置） */
 QLabel#badge {
     border-radius: 17px; padding: 6px 16px; font-size: 12px; letter-spacing: 1px;
-    color: %ok%; background: rgba(123,216,143,0.08); border: 1px solid rgba(123,216,143,0.25);
-}
-QLabel#badge.off {
-    color: %err%; background: rgba(242,139,130,0.08); border: 1px solid rgba(242,139,130,0.3);
 }
 QLabel#heroTitle { color: %dim%; font-size: 13px; letter-spacing: 2px; }
 QLabel#addr {
@@ -71,12 +63,7 @@ QLabel#addr {
 QLabel#addr:hover { background: %accentDim%; }
 QLabel#sub { color: %dim%; font-size: 12px; }
 QPushButton#power {
-    border-radius: 44px; border: 2px solid %ok%; color: %ok%;
-    background: rgba(123,216,143,0.1); font-size: 28px; font-weight: 700;
-}
-QPushButton#power:hover { background: %glow%; }
-QPushButton#power.stop {
-    border-color: %err%; color: %err%; background: rgba(242,139,130,0.1);
+    border-radius: 44px; font-size: 28px; font-weight: 700;
 }
 
 /* 日志页 */
@@ -95,21 +82,15 @@ QLineEdit, QSpinBox { background: %surfaceHi%; border: 1px solid %line%;
 QLineEdit:focus, QSpinBox:focus { border-color: %accent%; }
 QLabel#section { color: %dim%; font-size: 12px; font-weight: 600; letter-spacing: 1px; }
 
-/* 开关（QCheckBox 伪滑钮） */
-QCheckBox::indicator {
-    width: 40px; height: 22px; border-radius: 11px;
-    background: %line%;
-}
-QCheckBox::indicator:checked { background: %accent%; }
-QCheckBox::indicator:disabled { background: %surfaceHi%; }
-
 QPushButton#sbtn {
     background: %surfaceHi%; border: 1px solid %line%; border-radius: 9px;
     padding: 9px 22px; font-size: 13px; color: %text%;
 }
 QPushButton#sbtn:hover { border-color: %accent%; }
-QPushButton#saveBtn { background: %accentDim%; border-color: %accentDim%;
-    color: %accent%; font-weight: 600; }
+QPushButton#saveBtn {
+    background: %accentDim%; border: 1px solid %accentDim%; border-radius: 9px;
+    padding: 9px 22px; font-size: 13px; color: %accent%; font-weight: 600;
+}
 QPushButton#saveBtn:hover { background: %accent%; color: #fff; }
 
 QScrollBar:vertical { background: transparent; width: 8px; margin: 0; }
@@ -117,12 +98,15 @@ QScrollBar::handle:vertical { background: %line%; border-radius: 4px; min-height
 QScrollBar::handle:vertical:hover { background: %accentDim%; }
 QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
 )")
-    .replace("%bg%", c.bg).replace("%side%", c.side)
-    .replace("%surface%", c.surface).replace("%surfaceHi%", c.surfaceHi)
-    .replace("%line%", c.line).replace("%text%", c.text).replace("%dim%", c.dim)
-    .replace("%accent%", c.accent).replace("%accentDim%", c.accentDim)
-    .replace("%ok%", c.ok).replace("%err%", c.err).replace("%glow%", c.glowOk);
-    return t;
+        .replace(QStringLiteral("%bg%"), QString::fromLatin1(c.bg))
+        .replace(QStringLiteral("%side%"), QString::fromLatin1(c.side))
+        .replace(QStringLiteral("%surface%"), QString::fromLatin1(c.surface))
+        .replace(QStringLiteral("%surfaceHi%"), QString::fromLatin1(c.surfaceHi))
+        .replace(QStringLiteral("%line%"), QString::fromLatin1(c.line))
+        .replace(QStringLiteral("%text%"), QString::fromLatin1(c.text))
+        .replace(QStringLiteral("%dim%"), QString::fromLatin1(c.dim))
+        .replace(QStringLiteral("%accent%"), QString::fromLatin1(c.accent))
+        .replace(QStringLiteral("%accentDim%"), QString::fromLatin1(c.accentDim));
 }
 
 // 读取持久化的主题选择（默认深色）
@@ -131,12 +115,17 @@ inline bool isDark()
     QSettings s;
     return s.value(QStringLiteral("ui/dark"), true).toBool();
 }
-inline void setDark(bool d) { QSettings s; s.setValue(QStringLiteral("ui/dark"), d); }
+inline void setDark(bool d)
+{
+    QSettings s;
+    s.setValue(QStringLiteral("ui/dark"), d);
+}
 
 inline void apply(QApplication &app, bool darkTheme)
 {
     app.setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
     const C c = darkTheme ? dark() : light();
+    const QColor accent(c.accent), line(c.line), dim(c.dim), surfaceHi(c.surfaceHi);
     QPalette pal;
     pal.setColor(QPalette::Window, QColor(c.bg));
     pal.setColor(QPalette::WindowText, QColor(c.text));
@@ -146,6 +135,13 @@ inline void apply(QApplication &app, bool darkTheme)
     pal.setColor(QPalette::ButtonText, QColor(c.text));
     pal.setColor(QPalette::Highlight, QColor(c.accentDim));
     pal.setColor(QPalette::HighlightedText, QColor(c.text));
+    pal.setColor(QPalette::Link, accent);
+    pal.setColor(QPalette::Mid, line);
+    pal.setColor(QPalette::PlaceholderText, dim);
+    pal.setColor(QPalette::Disabled, QPalette::WindowText, dim);
+    pal.setColor(QPalette::Disabled, QPalette::Text, dim);
+    pal.setColor(QPalette::Disabled, QPalette::ButtonText, dim);
+    pal.setColor(QPalette::Disabled, QPalette::Mid, surfaceHi);
     app.setPalette(pal);
     app.setStyleSheet(qss(c));
 }
